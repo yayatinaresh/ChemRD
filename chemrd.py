@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QFormLayout, QPlainTextEdit, QLineEdit, QComboBox, QPushButton, QLabel,
     QScrollArea, QGridLayout, QFrame, QFileDialog, QDoubleSpinBox, QSpinBox,
     QMessageBox, QCheckBox, QGraphicsItem, QGraphicsScene, QGraphicsView, QStyle,
-    QTabWidget, QGraphicsRectItem, QToolButton,
+    QTabWidget, QGraphicsRectItem, QToolButton, QTreeWidget, QTreeWidgetItem,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtSvgWidgets import QSvgWidget
@@ -269,11 +269,7 @@ def make_template(core):
 
 def _is_linear(t):
     """True for an acyclic, unbranched, connected chain of >= 3 atoms."""
-    try:
-        nring = t.GetRingInfo().NumRings()
-    except RuntimeError:  # SMARTS-derived: ring info not computed yet
-        Chem.FastFindRings(t)
-        nring = t.GetRingInfo().NumRings()
+    nring = _num_rings(t)
     if nring or t.GetNumAtoms() < 3:
         return False
     if any(a.GetDegree() > 2 for a in t.GetAtoms()):
@@ -281,12 +277,16 @@ def _is_linear(t):
     return len(Chem.GetMolFrags(t)) == 1
 
 
-def _has_ring(t):
+def _num_rings(t):
     try:
-        return t.GetRingInfo().NumRings() > 0
-    except RuntimeError:
+        return t.GetRingInfo().NumRings()
+    except RuntimeError:  # SMARTS-derived: ring info not computed yet
         Chem.FastFindRings(t)
-        return t.GetRingInfo().NumRings() > 0
+        return t.GetRingInfo().NumRings()
+
+
+def _has_ring(t):
+    return _num_rings(t) > 0
 
 
 def longest_chain(mol):
@@ -589,6 +589,762 @@ class LookupThread(QThread):
         self.got.emit(ok, bad)
 
 
+# ---------------------------------------------------------------- properties
+E_MASS = 0.000548579909  # electron mass (Da)
+PUG = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
+PUG_VIEW = "https://pubchem.ncbi.nlm.nih.gov/rest/pug_view/data/compound/%d/JSON?heading=%s"
+
+
+def _num(v, nd=4):
+    """A float with up to nd decimals, trailing zeros dropped."""
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v != v:
+            return "n/a"
+        if v and (abs(v) < 10 ** -nd or abs(v) >= 1e7):
+            return "%.3e" % v
+        return ("%.*f" % (nd, v)).rstrip("0").rstrip(".") or "0"
+    return str(v)
+
+
+def chem_copy(mol):
+    """A copy for computing properties, ring information included (a drawn
+    molecule may not have it); same atom order."""
+    m = Chem.Mol(mol)
+    m.RemoveAllConformers()
+    try:
+        Chem.SanitizeMol(m)
+    except Exception:  # noqa: BLE001
+        m.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(m)
+    return m
+
+
+def _atom_counts(mol, atoms=None):
+    """{element: n} of some atoms (default all) with their hydrogens;
+    isotope-labelled atoms as e.g. '13C', '2H'."""
+    c = {}
+    for i in (range(mol.GetNumAtoms()) if atoms is None else atoms):
+        a = mol.GetAtomWithIdx(i)
+        s = a.GetSymbol() if not a.GetIsotope() else "%d%s" % (a.GetIsotope(), a.GetSymbol())
+        c[s] = c.get(s, 0) + 1
+        h = a.GetTotalNumHs()
+        if h:
+            c["H"] = c.get("H", 0) + h
+    return c
+
+
+def _add(c, d, sign=1):
+    """c + sign * d, or None if an element would go negative."""
+    out = dict(c)
+    for s, n in d.items():
+        out[s] = out.get(s, 0) + sign * n
+        if out[s] < 0:
+            return None
+        if out[s] == 0:
+            del out[s]
+    return out
+
+
+def _bare(s):
+    return re.sub(r"^\d+", "", s)
+
+
+def hill(c):
+    """[(element, n)] in Hill order: C, H, then alphabetical (no C: all alphabetical)."""
+    keys = sorted(c, key=lambda s: (_bare(s), s))
+    if any(_bare(s) == "C" for s in c):
+        first = [s for s in keys if _bare(s) == "C"] + [s for s in keys if _bare(s) == "H"]
+        keys = first + [s for s in keys if s not in first]
+    return [(s, c[s]) for s in keys if c[s]]
+
+
+def formula_text(c, charge=0, radical=False, rich=False):
+    """'C9H9O4+' (rich=True: 'C_9H_9O_4^+', the canvas text markup)."""
+    out = ""
+    for s, n in hill(c):
+        iso = re.match(r"(\d+)(\D+)$", s)
+        if iso:  # 13C -> [13C] (rich: ^{13}C)
+            s = ("^{%s}%s" % iso.groups()) if rich else "[%s]" % s
+        out += s + (("_%d" % n if rich else str(n)) if n > 1 else "")
+    ch = ""
+    if charge:
+        ch += ("%d" % abs(charge) if abs(charge) > 1 else "") + ("+" if charge > 0 else "−")
+    if radical:
+        ch += "•"
+    if ch:
+        out += ("^{%s}" % ch) if rich else ch
+    return out
+
+
+_ISO = {}
+
+
+def isotopes(sym):
+    """[(mass, fraction)] of the natural isotopes of an element; a labelled
+    '13C' is the one isotope."""
+    if sym not in _ISO:
+        pt = Chem.GetPeriodicTable()
+        lab = re.match(r"(\d+)(\D+)$", sym)
+        if lab:
+            out = [(pt.GetMassForIsotope(lab.group(2), int(lab.group(1))), 1.0)]
+        else:
+            base = int(round(pt.GetMostCommonIsotopeMass(sym)))
+            out = [(pt.GetMassForIsotope(sym, n), pt.GetAbundanceForIsotope(sym, n) / 100.0)
+                   for n in range(max(1, base - 12), base + 14)]
+            out = [(m, a) for m, a in out if a > 0] or [(pt.GetMostCommonIsotopeMass(sym), 1.0)]
+            tot = sum(a for _, a in out)
+            out = [(m, a / tot) for m, a in out]
+        _ISO[sym] = out
+    return _ISO[sym]
+
+
+def mono_mass(c):
+    """Monoisotopic mass: the most abundant isotope of each element (as RDKit's ExactMolWt)."""
+    return sum(n * max(isotopes(s), key=lambda t: t[1])[0] for s, n in c.items())
+
+
+def ion_mz(c, charge):
+    z = abs(charge) or 1
+    return (mono_mass(c) - charge * E_MASS) / z
+
+
+def isotope_pattern(c, charge=1, merge=0.01, cutoff=0.05):
+    """[(m/z, % of the highest)] of the ion with formula c: every isotope
+    combination, peaks closer than `merge` Da added up, above `cutoff` %."""
+    peaks = {0.0: 1.0}
+    for s, n in c.items():
+        iso = isotopes(s)
+        for _ in range(n):
+            new = {}
+            for m, p in peaks.items():
+                for im, ip in iso:
+                    k = round(m + im, 5)
+                    new[k] = new.get(k, 0.0) + p * ip
+            top = max(new.values())
+            peaks = {m: p for m, p in new.items() if p > top * 1e-7}
+    groups = []
+    for m in sorted(peaks):
+        if groups and m - groups[-1][-1][0] < merge:
+            groups[-1].append((m, peaks[m]))
+        else:
+            groups.append([(m, peaks[m])])
+    z = abs(charge) or 1
+    out = []
+    for g in groups:
+        p = sum(q for _, q in g)
+        out.append(((sum(m * q for m, q in g) / p - charge * E_MASS) / z, p))
+    top = max(p for _, p in out)
+    return [(m, 100.0 * p / top) for m, p in out if 100.0 * p / top >= cutoff]
+
+
+# Ions for the mass panel: label (canvas markup), formula added to M, charge,
+# radical, source written in the HRMS line
+ION_TYPES = [
+    ("M^{+•}", {}, 1, True, "EI"),
+    ("[M + H]^+", {"H": 1}, 1, False, "ESI"),
+    ("[M + Na]^+", {"Na": 1}, 1, False, "ESI"),
+    ("[M + K]^+", {"K": 1}, 1, False, "ESI"),
+    ("[M + NH_4]^+", {"N": 1, "H": 4}, 1, False, "ESI"),
+    ("[M − H]^{−}", {"H": -1}, -1, False, "ESI"),
+    ("[M + Cl]^{−}", {"Cl": 1}, -1, False, "ESI"),
+    ("[M + HCOO]^{−}", {"C": 1, "H": 1, "O": 2}, -1, False, "ESI"),
+]
+
+
+def plain(markup):
+    """Canvas markup -> plain text: 'C_9H_8O_4^+' -> 'C9H8O4+'."""
+    return "".join(s for s, _ in rich_segments(markup))
+
+
+def mol_ions(mol):
+    """[(label, ion formula, charge, radical, source)] for a molecule; a
+    charged molecule (a salt cation, a zwitterion counts as neutral) is its own ion."""
+    q = Chem.GetFormalCharge(mol)
+    c = _atom_counts(mol)
+    if q:
+        sign = "+" if q > 0 else "−"
+        return [("M^{%s}" % ((str(abs(q)) if abs(q) > 1 else "") + sign), c, q, False, "ESI")]
+    out = []
+    for lab, d, z, rad, src in ION_TYPES:
+        ion = _add(c, d)
+        if ion is not None:
+            out.append((lab, ion, z, rad, src))
+    return out
+
+
+def hrms_line(label, ion, charge, radical, source):
+    """'HRMS (ESI) m/z: [M + H]^+ calcd for C_9H_9O_4^+ 181.0495' (canvas markup)."""
+    return "HRMS (%s) m/z: %s calcd for %s %.4f" % (
+        source, label, formula_text(ion, charge, radical, rich=True), ion_mz(ion, charge))
+
+
+def elemental_line(c):
+    """'Anal. calcd for C_9H_8O_4: C, 60.00; H, 4.48' (C, H, N, S, as journals ask)."""
+    pt = Chem.GetPeriodicTable()
+    tot = sum(n * pt.GetAtomicWeight(_bare(s)) for s, n in c.items())
+    parts = ["%s, %.2f" % (s, 100.0 * c[s] * pt.GetAtomicWeight(s) / tot)
+             for s in ("C", "H", "N", "S") if c.get(s)]
+    return "Anal. calcd for %s: %s" % (formula_text(c, rich=True), "; ".join(parts))
+
+
+def _stereo(mol):
+    centres = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)
+    dbl = sum(1 for b in mol.GetBonds() if b.GetStereo() != Chem.BondStereo.STEREONONE)
+    return len(centres), sum(1 for _, t in centres if t == "?"), dbl
+
+
+def rdkit_properties(mol):
+    """[(group, name, value, paste text)] computed by RDKit. paste: the text
+    put on the canvas (markup), None to use 'name: value'."""
+    from rdkit.Chem import Crippen, Descriptors, Lipinski, QED, rdMolDescriptors as rd
+    from rdkit.Chem.inchi import MolToInchi, MolToInchiKey
+    mol = chem_copy(mol)
+    c = _atom_counts(mol)
+    q = Chem.GetFormalCharge(mol)
+    out = []
+
+    def add(group, name, value, paste=None):
+        out.append((group, name, value if isinstance(value, str) else _num(value), paste))
+
+    form = formula_text(c, q)
+    add("Identity", "Formula", form, formula_text(c, q, rich=True))
+    add("Identity", "SMILES", Chem.MolToSmiles(mol))
+    add("Identity", "InChI", MolToInchi(mol) or "n/a")
+    add("Identity", "InChIKey", MolToInchiKey(mol) or "n/a")
+    mw = Descriptors.MolWt(mol)
+    add("Mass", "Molecular weight (g/mol)", "%.2f" % mw, "MW %.2f" % mw)
+    add("Mass", "Monoisotopic mass", "%.4f" % mono_mass(c), "exact mass %.4f" % mono_mass(c))
+    add("Mass", "Nominal mass", str(int(round(sum(
+        n * round(max(isotopes(s), key=lambda t: t[1])[0]) for s, n in c.items())))))
+    add("Mass", "Elemental analysis", elemental_line(c).split(": ", 1)[1], elemental_line(c))
+    pt = Chem.GetPeriodicTable()
+    tot = sum(n * pt.GetAtomicWeight(_bare(s)) for s, n in c.items())
+    for s, n in hill(c):
+        add("Composition (mass %)", _bare(s) if s == _bare(s) else s,
+            "%.2f" % (100.0 * n * pt.GetAtomicWeight(_bare(s)) / tot))
+    logp, mr = Crippen.MolLogP(mol), Crippen.MolMR(mol)
+    tpsa = rd.CalcTPSA(mol)
+    hbd, hba = rd.CalcNumHBD(mol), rd.CalcNumHBA(mol)
+    rot = rd.CalcNumRotatableBonds(mol)
+    viol = sum((mw > 500, logp > 5, Lipinski.NHOHCount(mol) > 5, Lipinski.NOCount(mol) > 10))
+    add("Drug-likeness", "cLogP (Crippen)", "%.2f" % logp, "cLogP %.2f" % logp)
+    add("Drug-likeness", "Molar refractivity", "%.2f" % mr)
+    add("Drug-likeness", "TPSA (Å²)", "%.2f" % tpsa, "TPSA %.1f Å^2" % tpsa)
+    add("Drug-likeness", "H-bond donors", hbd)
+    add("Drug-likeness", "H-bond acceptors", hba)
+    add("Drug-likeness", "Rotatable bonds", rot)
+    add("Drug-likeness", "Lipinski violations", viol)
+    add("Drug-likeness", "Veber (rot. bonds ≤ 10, TPSA ≤ 140)", rot <= 10 and tpsa <= 140)
+    add("Drug-likeness", "Fraction sp3 C", "%.2f" % rd.CalcFractionCSP3(mol))
+    try:
+        add("Drug-likeness", "QED", "%.3f" % QED.qed(mol))
+    except Exception:  # noqa: BLE001
+        pass
+    nc, nu, nd = _stereo(mol)
+    ring_info = mol.GetRingInfo()
+    dbe = None
+    if all(_bare(s) in ("C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I", "Si", "B") for s in c):
+        x = sum(n for s, n in c.items() if _bare(s) in ("H", "F", "Cl", "Br", "I"))
+        nn = sum(n for s, n in c.items() if _bare(s) in ("N", "P", "B"))
+        cc = sum(n for s, n in c.items() if _bare(s) in ("C", "Si"))
+        dbe = cc - x / 2.0 + nn / 2.0 + 1
+    add("Structure", "Heavy atoms", mol.GetNumHeavyAtoms())
+    add("Structure", "Atoms (with H)", sum(c.values()))
+    add("Structure", "Heteroatoms", rd.CalcNumHeteroatoms(mol))
+    add("Structure", "Rings", ring_info.NumRings())
+    add("Structure", "Aromatic rings", rd.CalcNumAromaticRings(mol))
+    if dbe is not None:
+        add("Structure", "Double bond equivalents", dbe)
+    add("Structure", "Stereocentres (undefined)", "%d (%d)" % (nc, nu))
+    add("Structure", "Stereo double bonds", nd)
+    add("Structure", "Formal charge", q)
+    add("Structure", "Radical electrons", Descriptors.NumRadicalElectrons(mol))
+    try:
+        desc = Descriptors.CalcMolDescriptors(mol)
+    except Exception:  # noqa: BLE001
+        desc = {}
+    for k in sorted(desc, key=str.lower):
+        add("All RDKit descriptors (%d)" % len(desc), k, desc[k])
+    return out
+
+
+# ---- PubChem: properties, experimental data, safety, mass spectra
+PUBCHEM_PROPS = [
+    ("Title", "Name"), ("IUPACName", "IUPAC name"), ("MolecularFormula", "Formula"),
+    ("MolecularWeight", "Molecular weight"), ("ExactMass", "Exact mass"),
+    ("MonoisotopicMass", "Monoisotopic mass"), ("XLogP", "XLogP3"), ("TPSA", "TPSA (Å²)"),
+    ("Complexity", "Complexity"), ("Charge", "Charge"), ("HBondDonorCount", "H-bond donors"),
+    ("HBondAcceptorCount", "H-bond acceptors"), ("RotatableBondCount", "Rotatable bonds"),
+    ("HeavyAtomCount", "Heavy atoms"), ("AtomStereoCount", "Stereocentres"),
+    ("DefinedAtomStereoCount", "Defined stereocentres"),
+    ("UndefinedAtomStereoCount", "Undefined stereocentres"),
+    ("BondStereoCount", "Stereo bonds"), ("CovalentUnitCount", "Covalent units"),
+    ("Volume3D", "Volume (3D conformer)"), ("InChIKey", "InChIKey"),
+]
+_PUBCHEM_CACHE = {}
+# how an experimental value is written below a structure ({} = the value)
+EXP_PASTE = {"Melting Point": "m.p. {}", "Boiling Point": "b.p. {}", "Density": "d {}",
+             "Flash Point": "flash point {}", "Refractive Index": "n_D {}", "LogP": "log P {}",
+             "Dissociation Constants": "pK_a {}", "Solubility": "solubility {}",
+             "Optical Rotation": "[α]_D {}", "Vapor Pressure": "vapour pressure {}"}
+
+
+def _get_json(url, data=None, timeout=20):
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": "ChemRD"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise ValueError("PubChem: HTTP %d" % e.code)
+    except urllib.error.URLError as e:
+        raise ValueError("no connection to PubChem (%s)" % e.reason)
+
+
+def pubchem_cid(mol):
+    """PubChem CID of a molecule (by InChIKey, then by SMILES), or None."""
+    from rdkit.Chem.inchi import MolToInchiKey
+    key = MolToInchiKey(mol)
+    d = _get_json("%s/compound/inchikey/%s/cids/JSON" % (PUG, key)) if key else None
+    if not d:
+        d = _get_json("%s/compound/smiles/cids/JSON" % PUG,
+                      urllib.parse.urlencode({"smiles": Chem.MolToSmiles(mol)}).encode())
+    cids = ((d or {}).get("IdentifierList") or {}).get("CID") or []
+    return cids[0] if cids and cids[0] else None
+
+
+def _markup_string(v):
+    """Text of a PUG View value."""
+    if "StringWithMarkup" in v:
+        return "; ".join(s.get("String", "").strip() for s in v["StringWithMarkup"]).strip()
+    if "Number" in v:
+        return " ".join(_num(x) for x in v["Number"]) + (" " + v["Unit"] if v.get("Unit") else "")
+    return ""
+
+
+def _sections(sec):
+    yield sec
+    for s in sec.get("Section", []):
+        yield from _sections(s)
+
+
+def _pug_view(cid, heading):
+    d = _get_json(PUG_VIEW % (cid, urllib.parse.quote_plus(heading)))
+    return {"Section": (d or {}).get("Record", {}).get("Section", [])}
+
+
+def pubchem_record(mol):
+    """Everything PubChem has for a molecule that fits the properties panel:
+    {"cid", "rows": [(group, name, value, paste, all values)]}. Network."""
+    smi = Chem.MolToSmiles(mol)
+    if smi in _PUBCHEM_CACHE:
+        return _PUBCHEM_CACHE[smi]
+    cid = pubchem_cid(mol)
+    if cid is None:
+        raise ValueError("not in PubChem")
+    rows = [("PubChem", "CID", str(cid), "PubChem CID %d" % cid, [])]
+    d = _get_json("%s/compound/cid/%d/property/%s/JSON"
+                  % (PUG, cid, ",".join(k for k, _ in PUBCHEM_PROPS)))
+    props = ((d or {}).get("PropertyTable", {}).get("Properties") or [{}])[0]
+    for k, name in PUBCHEM_PROPS:
+        if props.get(k) not in (None, ""):
+            v = str(props[k])
+            paste = v if k in ("Title", "IUPACName") else None
+            rows.append(("PubChem", name, v, paste, []))
+    syn = _get_json("%s/compound/cid/%d/synonyms/JSON" % (PUG, cid))
+    names = ((syn or {}).get("InformationList", {}).get("Information") or [{}])[0].get("Synonym", [])
+    cas = [s for s in names if re.fullmatch(r"\d{2,7}-\d\d-\d", s)]
+    if cas:
+        rows.append(("PubChem", "CAS number", cas[0], "CAS %s" % cas[0], cas))
+    if names:
+        rows.append(("PubChem", "Synonyms", "; ".join(names[:6]), None, names[:40]))
+    for heading, group in (("Experimental Properties", "Experimental (PubChem)"),
+                           ("GHS Classification", "Safety (PubChem, GHS)")):
+        for sec in _sections(_pug_view(cid, heading)):
+            info = sec.get("Information", [])
+            if not info or sec.get("TOCHeading") in ("Collision Cross Section",):
+                continue
+            if heading == "GHS Classification":  # one value per field, first report
+                seen = {}
+                for i in info:
+                    n = i.get("Name") or "Note"
+                    if n == "Pictogram(s)":
+                        v = ", ".join(m.get("Extra", "") for s in i["Value"].get("StringWithMarkup", [])
+                                      for m in s.get("Markup", []) if m.get("Extra"))
+                    elif n == "GHS Hazard Statements":
+                        v = "; ".join(s.get("String", "").split(":")[0].split(" (")[0]
+                                      for s in i["Value"].get("StringWithMarkup", []))
+                    else:
+                        v = _markup_string(i["Value"])
+                    if v and n not in seen and n not in ("Note", "ECHA C&L Notifications Summary"):
+                        seen[n] = v
+                for n, v in seen.items():
+                    rows.append((group, n, v, None, []))
+                continue
+            vals = []
+            for i in info:
+                v = _markup_string(i.get("Value", {}))
+                if v and v not in vals:
+                    vals.append(v)
+            if vals:
+                head = sec.get("TOCHeading", "?")
+                rows.append((group, head, vals[0], EXP_PASTE.get(head), vals))
+    rec = {"cid": cid, "rows": rows}
+    _PUBCHEM_CACHE[smi] = rec
+    return rec
+
+
+def _peaks(text_list):
+    """['195.0 1', '120.0 0.81'] -> [(mz, % of highest)]."""
+    pk = []
+    for t in text_list:
+        p = t.split()
+        try:
+            pk.append((float(p[0]), float(p[1]) if len(p) > 1 else None))
+        except (ValueError, IndexError):
+            continue
+    if not pk:
+        return []
+    if any(i is None for _, i in pk):  # NIST style: top, 2nd, 3rd peak without heights
+        return [(m, 100.0 - 25.0 * k) for k, (m, _) in enumerate(pk)]
+    top = max(i for _, i in pk) or 1.0
+    return [(m, 100.0 * i / top) for m, i in pk]
+
+
+def pubchem_spectra(mol):
+    """Experimental MS peak lists PubChem holds for a molecule (its five
+    highest peaks each): [{"title", "kind", "precursor", "peaks", "info"}]. Network."""
+    cid = (_PUBCHEM_CACHE.get(Chem.MolToSmiles(mol)) or {}).get("cid") or pubchem_cid(mol)
+    if cid is None:
+        raise ValueError("not in PubChem")
+    out = []
+    for sec in _sections(_pug_view(cid, "Mass Spectrometry")):
+        info = sec.get("Information", [])
+        if not info:
+            continue
+        recs, cur, ref = [], {}, None
+        for i in info:
+            n = i.get("Name") or ""
+            if cur and (n in cur or i.get("ReferenceNumber") != ref):
+                recs.append(cur)
+                cur = {}
+            ref = i.get("ReferenceNumber")
+            v = i.get("Value", {})
+            if "StringWithMarkup" in v and n in ("Top 5 Peaks", "m/z Top Peak", "m/z 2nd Highest",
+                                                  "m/z 3rd Highest"):
+                cur[n] = [s.get("String", "") for s in v["StringWithMarkup"]]
+            else:
+                cur[n] = _markup_string(v)
+        if cur:
+            recs.append(cur)
+        for r in recs:
+            peaks = _peaks(r.get("Top 5 Peaks") or (r.get("m/z Top Peak", []) + r.get(
+                "m/z 2nd Highest", []) + r.get("m/z 3rd Highest", [])))
+            if not peaks:
+                continue
+            itype = r.get("Instrument Type") or r.get("Ionization") or ""
+            mode = (r.get("Ionization Mode") or "").lower()
+            prec = r.get("Precursor Adduct") or r.get("Precursor Type") or ""
+            up = itype.upper()
+            ci = up.startswith(("CI", "GC-CI", "APCI", "ESI", "LC-"))
+            ei = not ci and (sec.get("TOCHeading") == "GC-MS" or up.startswith(("EI", "GC-EI")))
+            if not prec:
+                prec = "M+•" if ei else ("[M-H]-" if mode.startswith("neg") else "[M+H]+")
+            ce = r.get("Collision Energy", "")
+            ident = r.get("Spectra ID") or r.get("Accession ID") or r.get("NIST Number") or ""
+            title = "%s %s %s%s%s" % (sec.get("TOCHeading", "MS"), itype, prec,
+                                      (", " + ce) if ce else "", (" #" + ident) if ident else "")
+            out.append({"title": " ".join(title.split()),
+                        "kind": "EI" if ei else ("CI" if up.startswith(("CI", "GC-CI")) else "ESI"),
+                        "precursor": prec, "peaks": peaks,
+                        "info": "; ".join("%s: %s" % (k, v) for k, v in r.items()
+                                          if isinstance(v, str) and v and k not in ("SPLASH",)),
+                        "id": ident})
+    if not out:
+        raise ValueError("PubChem has no mass spectra for this compound")
+    return out
+
+
+# ---- fragments (in-silico, rule based; no intensities)
+# neutral losses: name, formula, SMARTS of the group it comes from, radical
+LOSSES = [
+    ("H•", {"H": 1}, (), True),
+    ("CH3•", {"C": 1, "H": 3}, ("[CH3]",), True),
+    ("OH•", {"O": 1, "H": 1}, ("[OX2H]",), True),
+    ("OCH3•", {"C": 1, "H": 3, "O": 1}, ("[CH3][OX2]",), True),
+    ("C2H5•", {"C": 2, "H": 5}, ("[CH3][CH2]",), True),
+    ("Cl•", {"Cl": 1}, ("[Cl]",), True),
+    ("Br•", {"Br": 1}, ("[Br]",), True),
+    ("I•", {"I": 1}, ("[I]",), True),
+    ("NO2•", {"N": 1, "O": 2}, ("[N+](=O)[O-]", "N(=O)=O"), True),
+    ("H2O", {"H": 2, "O": 1}, ("[OX2H]",), False),
+    ("NH3", {"N": 1, "H": 3}, ("[NX3;!H0;!$(N-C=O);!$(N-S=O)]",), False),
+    ("CO", {"C": 1, "O": 1}, ("c[CX3]=[OX1]", "[#6;R]=[OX1]", "[CX3H1]=[OX1]", "c[OX2H]",
+                               "[CX3](=[OX1])[OX2]"), False),
+    ("CO2", {"C": 1, "O": 2}, ("C(=O)[OX2]",), False),
+    ("CH2O", {"C": 1, "H": 2, "O": 1}, ("[CH2][OX2H]", "[CH3][OX2]"), False),
+    ("CH3OH", {"C": 1, "H": 4, "O": 1}, ("[CH3][OX2]",), False),
+    ("C2H2O (ketene)", {"C": 2, "H": 2, "O": 1}, ("[CH3]C(=O)[O,N]",), False),
+    ("C2H4", {"C": 2, "H": 4}, ("[CH3][CH2][O,N,C]",), False),
+    ("HCN", {"H": 1, "C": 1, "N": 1}, ("[n]", "C#N"), False),
+    ("HF", {"H": 1, "F": 1}, ("[F]",), False),
+    ("HCl", {"H": 1, "Cl": 1}, ("[Cl]",), False),
+    ("HBr", {"H": 1, "Br": 1}, ("[Br]",), False),
+    ("HI", {"H": 1, "I": 1}, ("[I]",), False),
+    ("SO2", {"S": 1, "O": 2}, ("S(=O)=O",), False),
+    ("H2S", {"H": 2, "S": 1}, ("[SX2H]",), False),
+]
+_LOSS_PATS = {}
+
+
+def _loss_atoms(mol, smarts):
+    """Matches (atom tuples) of the first of the patterns that matches;
+    [()] = no pattern needed; [] = no match."""
+    if not smarts:
+        return [()]
+    for s in smarts:
+        if s not in _LOSS_PATS:
+            _LOSS_PATS[s] = Chem.MolFromSmarts(s)
+        m = mol.GetSubstructMatches(_LOSS_PATS[s])
+        if m:
+            return list(m)
+    return []
+
+
+def _side(mol, start, cut):
+    """Atoms reachable from start without crossing the bonds in cut (atom pairs)."""
+    seen, todo = {start}, [start]
+    while todo:
+        a = todo.pop()
+        for nb in mol.GetAtomWithIdx(a).GetNeighbors():
+            j = nb.GetIdx()
+            if j not in seen and (a, j) not in cut and (j, a) not in cut:
+                seen.add(j)
+                todo.append(j)
+    return seen
+
+
+def _lab(mol, i):
+    return "%s%d" % (mol.GetAtomWithIdx(i).GetSymbol(), i + 1)
+
+
+def _cleavage_kind(mol, centre, side):
+    """What the cation at `centre` (atom keeping the charge) is called."""
+    a = mol.GetAtomWithIdx(centre)
+    nbs = [n for n in a.GetNeighbors() if n.GetIdx() in side]
+    if a.GetSymbol() == "C" and any(
+            mol.GetBondBetweenAtoms(centre, n.GetIdx()).GetBondTypeAsDouble() == 2
+            and n.GetSymbol() == "O" for n in nbs):
+        return "acylium"
+    if a.GetSymbol() in ("N", "O", "S"):
+        return "%s-centred" % a.GetSymbol()
+    if any(n.GetSymbol() in ("N", "O", "S") and not n.GetIsAromatic() for n in nbs):
+        return "α-cleavage (onium)"
+    if a.GetIsAromatic():
+        return "aryl"
+    if any(n.GetIsAromatic() for n in nbs):
+        return "benzylic"
+    if any(mol.GetBondBetweenAtoms(centre, n.GetIdx()).GetBondTypeAsDouble() == 2 for n in nbs):
+        return "vinyl"
+    return "alkyl"
+
+
+def _piece_smiles(mol, atoms, centre, charge):
+    """SMILES of a cut-off piece with the charge on the atom that lost its bond."""
+    rw = Chem.RWMol(mol)
+    for b in list(mol.GetBonds()):
+        i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if (i in atoms) != (j in atoms):
+            rw.RemoveBond(i, j)
+    a = rw.GetAtomWithIdx(centre)
+    h = mol.GetAtomWithIdx(centre).GetTotalNumHs()
+    a.SetFormalCharge(a.GetFormalCharge() + charge)
+    a.SetNoImplicit(True)
+    a.SetNumExplicitHs(h)
+    try:
+        m = rw.GetMol()
+        m.UpdatePropertyCache(strict=False)
+        smi = Chem.MolFragmentToSmiles(m, sorted(atoms))
+        return smi if Chem.MolFromSmiles(smi) is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fragment_ions(mol, ion):
+    """Candidate fragment ions of one ion of the molecule (from mol_ions):
+    simple bond cleavages, McLafferty, retro-Diels-Alder and common neutral
+    losses (one or two in a row). [{"mz", "formula", "charge", "radical",
+    "how", "atoms", "smiles"}], highest m/z first. Rule-based candidates for
+    assigning peaks: this does not predict which peaks appear or how strong."""
+    label, c_ion, z, rad, src = ion
+    mol = chem_copy(mol)
+    q = Chem.GetFormalCharge(mol)
+    ei = rad
+    out = []
+
+    def add(c, charge, radical, how, atoms=(), smiles=None):
+        if c is None or not c:
+            return
+        out.append({"mz": ion_mz(c, charge), "formula": c, "charge": charge, "radical": radical,
+                    "how": how, "atoms": tuple(sorted(atoms)), "smiles": smiles})
+
+    add(c_ion, z, rad, "%s (precursor)" % plain(label))
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    if not q:  # bond cleavages: the charge on either piece
+        for b in mol.GetBonds():
+            if b.IsInRing() or b.GetBondType() != Chem.BondType.SINGLE:
+                continue
+            i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+            if mol.GetAtomWithIdx(i).GetAtomicNum() == 1 or mol.GetAtomWithIdx(j).GetAtomicNum() == 1:
+                continue
+            for keep, other in ((i, j), (j, i)):
+                side = _side(mol, keep, {(i, j)})
+                c = _atom_counts(mol, side)
+                bond = "%s–%s" % (_lab(mol, keep), _lab(mol, other))
+                kind = _cleavage_kind(mol, keep, side)
+                if z > 0 and (ei or label.startswith("[M + H]")):
+                    add(c, 1, False, "%s cleavage, %s cation" % (bond, kind), side,
+                        _piece_smiles(mol, side, keep, 1))
+                    if not ei:  # charge-directed: the piece takes the proton and an H
+                        add(_add(c, {"H": 2}), 1, False, "%s cleavage, piece + 2H (H transfer)" % bond, side)
+                    else:
+                        add(_add(c, {"H": 1}), 1, True, "%s cleavage with H transfer" % bond, side)
+                elif z < 0 and label.startswith("[M − H]"):
+                    add(c, -1, False, "%s cleavage, anion" % bond, side,
+                        _piece_smiles(mol, side, keep, -1))
+                    add(_add(c, {"H": -2}), -1, False, "%s cleavage, piece − 2H (H transfer)" % bond, side)
+        if ei:
+            pat = Chem.MolFromSmarts("[OX1]=[#6]-[#6;X4]-!@[#6;X4]-[#6;!H0]")
+            for o, c1, ca, cb, cg in mol.GetSubstructMatches(pat):
+                side = _side(mol, ca, {(ca, cb)})
+                if cb in side:
+                    continue
+                add(_add(_atom_counts(mol, side), {"H": 1}), 1, True,
+                    "McLafferty (γ-H to O, %s–%s cleavage)" % (_lab(mol, ca), _lab(mol, cb)), side)
+            pat = Chem.MolFromSmarts("[#6]1=,:[#6]-[#6]-[#6]-[#6]-[#6]-1")
+            for a1, a2, a3, a4, a5, a6 in mol.GetSubstructMatches(pat):
+                cut = {(a3, a4), (a5, a6)}
+                diene = _side(mol, a1, cut)
+                if a4 in diene:
+                    continue
+                ene = _side(mol, a4, cut)
+                add(_atom_counts(mol, diene), 1, True, "retro-Diels–Alder, diene part", diene)
+                add(_atom_counts(mol, ene), 1, True, "retro-Diels–Alder, alkene part", ene)
+    losses = []
+    for name, f, smarts, lrad in LOSSES:
+        if lrad and not ei:
+            continue  # even-electron ions lose molecules, not radicals
+        found = _loss_atoms(mol, smarts)
+        if found:
+            losses.append((name, f, lrad, found))
+    seen = {formula_text(c_ion)}
+    gen = [(c_ion, rad, "", set(), {})]
+    for depth in range(3):  # up to three losses in a row, each new formula once
+        nxt = []
+        for c0, r0, how0, at0, used in gen:
+            for name, f, lrad, found in losses:
+                n = used.get(name, 0)
+                if (lrad and (depth or not r0)) or n >= len(found):
+                    continue  # one radical loss (from M+•); a group lost at most once
+                c = _add(c0, f, -1)
+                if not c or formula_text(c) in seen:
+                    continue
+                seen.add(formula_text(c))
+                how, atoms = how0 + " − " + name, at0 | set(found[n])
+                add(c, z, r0 != lrad, plain(label) + how, atoms)
+                if ei and not depth and found[n]:  # EI: the charge may stay on the lost piece
+                    add(f, 1, not lrad, "%s ion (the charge on the lost group)" % name.split()[0].rstrip("•"),
+                        found[n])
+                nxt.append((c, r0 != lrad, how, atoms, dict(used, **{name: n + 1})))
+        gen = nxt
+    best = {}
+    for f in out:  # one row per ion formula (the first way found)
+        k = (formula_text(f["formula"]), f["charge"], f["radical"])
+        if k not in best:
+            best[k] = f
+        elif len(best[k]["how"]) < 120 and f["how"] not in best[k]["how"]:
+            best[k] = dict(best[k], how=best[k]["how"] + "; or " + f["how"])
+    return sorted(best.values(), key=lambda f: -f["mz"])
+
+
+def sub_formulas(mz, c, charge, tol, limit=3):
+    """Elemental formulas within the ion formula c (H up to two more) whose
+    m/z is within tol of mz, best first: [(formula, error)]."""
+    z = abs(charge) or 1
+    target = mz * z + charge * E_MASS
+    els = [(s, n, max(isotopes(s), key=lambda t: t[1])[0]) for s, n in c.items() if s != "H"]
+    mh = max(isotopes("H"), key=lambda t: t[1])[0]
+    nh = c.get("H", 0) + 2
+    found, count = [], [0]
+
+    def rec(k, mass, cur):
+        count[0] += 1
+        if count[0] > 300000 or mass > target + tol:
+            return
+        if k == len(els):
+            h = int(round((target - mass) / mh))
+            if 0 <= h <= nh and abs(mass + h * mh - target) <= tol:
+                f = dict(cur)
+                if h:
+                    f["H"] = h
+                if not f:
+                    return
+                cc = sum(n for s, n in f.items() if _bare(s) in ("C", "Si"))
+                hal = sum(n for s, n in f.items() if _bare(s) in ("H", "F", "Cl", "Br", "I"))
+                nn = sum(n for s, n in f.items() if _bare(s) in ("N", "P"))
+                if cc - hal / 2.0 + nn / 2.0 + 1 >= -0.5:  # rings + double bonds
+                    found.append((f, (mass + h * mh - target) / z))
+            return
+        s, n, m = els[k]
+        for i in range(n + 1):
+            if i:
+                cur[s] = i
+            rec(k + 1, mass + i * m, cur)
+        cur.pop(s, None)
+
+    rec(0, 0.0, {})
+    found.sort(key=lambda t: abs(t[1]))
+    return found[:limit]
+
+
+def assign_peaks(peaks, frags, ion, nominal):
+    """Each experimental peak -> its candidate fragments (and, for accurate
+    masses, elemental formulas): [(mz, int, [fragment], [(formula, err)])]."""
+    out = []
+    for mz, inten in peaks:
+        tol = 0.5 if nominal else max(0.005, mz * 10e-6)
+        fr = sorted((f for f in frags if abs(f["mz"] - mz) <= tol), key=lambda f: abs(f["mz"] - mz))
+        sf = [] if nominal else sub_formulas(mz, ion[1], ion[2], tol)
+        out.append((mz, inten, fr, sf))
+    return out
+
+
+def ion_for(mol, precursor):
+    """The ion (from mol_ions) an experimental spectrum's precursor text means."""
+    ions = mol_ions(mol)
+    p = precursor.replace(" ", "").replace("−", "-")
+    table = {"M+•": "M^{+•}", "M+": "M^{+•}", "[M]+": "M^{+•}", "[M+H]+": "[M + H]^+",
+             "[M+Na]+": "[M + Na]^+", "[M+K]+": "[M + K]^+", "[M+NH4]+": "[M + NH_4]^+",
+             "[M-H]-": "[M − H]^{−}", "[M+Cl]-": "[M + Cl]^{−}", "[M+HCOO]-": "[M + HCOO]^{−}",
+             "[M+FA-H]-": "[M + HCOO]^{−}"}
+    want = table.get(p)
+    if want is None:  # e.g. [M+H-H2O]+: the ion it comes from
+        m = re.match(r"\[?M([+-](?:H|Na|K|NH4|Cl|HCOO))?", p)
+        if m and m.group(1):
+            want = table.get("[M%s]%s" % (m.group(1), "-" if p.endswith("-") else "+"))
+    for i in ions:
+        if i[0] == want:
+            return i
+    neg = p.endswith("-")
+    return next((i for i in ions if (i[2] < 0) == neg and not i[3]),
+                next((i for i in ions if (i[2] < 0) == neg), ions[0]))
+
+
 _ORGANIC = {1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 34, 35, 53}
 
 
@@ -874,15 +1630,23 @@ def _arial_widths():
 
 
 _ARIAL = _arial_widths()
-_MARK = re.compile(r"_\{(.*?)\}|_(\d+|[A-Za-z])|\^\{(.*?)\}|\^(\d*[+-]|\d+|[A-Za-z])")
+_MARK = re.compile(r"_\{(.*?)\}|_(\d+|[A-Za-z])|\^\{(.*?)\}|\^(\d*[+-]|\d+|[A-Za-z])|\\([_^|\\])")
 
 
 def rich_segments(text):
-    """Split 'H_2O', 'NH_4^+' ... into [(text, 0 normal | 1 sub | -1 sup)]."""
+    """Split 'H_2O', 'NH_4^+' ... into [(text, 0 normal | 1 sub | -1 sup)].
+    A backslash keeps the next _ ^ | or \\ as it is."""
     segs, pos = [], 0
     for m in _MARK.finditer(text):
         if m.start() > pos:
             segs.append((text[pos:m.start()], 0))
+        if m.group(5) is not None:
+            if segs and segs[-1][1] == 0:
+                segs[-1] = (segs[-1][0] + m.group(5), 0)
+            else:
+                segs.append((m.group(5), 0))
+            pos = m.end()
+            continue
         if m.group(1) is not None or m.group(2) is not None:
             segs.append((m.group(1) if m.group(1) is not None else m.group(2), 1))
         else:
@@ -912,7 +1676,7 @@ def text_svg(text, x, y, size=10.0):
             attrs += ' font-size="%.1f"' % (size * 0.7)
         cur = target
         parts.append("<tspan%s>%s</tspan>" % (attrs, escape(seg)))
-    return ('<text x="%.1f" y="%.1f" text-anchor="middle" '
+    return ('<text x="%.1f" y="%.1f" text-anchor="middle" xml:space="preserve" '
             'font-family="Arial, Helvetica, sans-serif" font-size="%g" fill="#000000">%s</text>'
             % (x, y, size, "".join(parts)))
 
@@ -1482,6 +2246,8 @@ class MolItem(QGraphicsItem):
             s = s or 9.6
             self.map = (self.atoms[0][0] - s * xy[0][0], self.atoms[0][1] + s * xy[0][1], s)
         self.update()
+        if self.canvas.mols.get(self.key) is self:
+            self.canvas.follow(self)
 
     def to_local(self, x, y):
         """A point in molecule (RDKit) coordinates -> item coordinates."""
@@ -1519,8 +2285,10 @@ class MolItem(QGraphicsItem):
 
 
 class TextItem(QGraphicsItem):
-    """Free text (with _ subscripts and ^ superscripts); pos = centre of baseline.
-    Its size is the label size of the journal style."""
+    """Free text (with _ subscripts and ^ superscripts), one or more lines;
+    pos = centre of the first baseline. Its size is the label size of the
+    journal style. A text with "mol" (a molecule key) and "off" stays at that
+    offset from the molecule's bottom centre when the molecule moves."""
 
     @property
     def SIZE(self):
@@ -1535,14 +2303,20 @@ class TextItem(QGraphicsItem):
         self.setPos(*model["pos"])
         self.refresh()
 
+    def lines(self, x=0.0, y=0.0):
+        lh = self.SIZE * 1.25
+        return [text_svg(t, x, y + k * lh, self.SIZE)
+                for k, t in enumerate(self.m["text"].split("\n"))]
+
     def refresh(self):
-        w = text_width(self.m["text"], self.SIZE)
+        rows = self.m["text"].split("\n")
+        w = max(text_width(t, self.SIZE) for t in rows)
         self.prepareGeometryChange()
-        self.box = QRectF(-w / 2.0 - 2.0, -self.SIZE * 1.05, w + 4.0, self.SIZE * 1.55)
+        self.box = QRectF(-w / 2.0 - 2.0, -self.SIZE * 1.05, w + 4.0,
+                          self.SIZE * 1.55 + (len(rows) - 1) * self.SIZE * 1.25)
         b = self.box
         self.renderer = QSvgRenderer(QByteArray(wrap_svg(
-            [text_svg(self.m["text"], 0, 0, self.SIZE)],
-            (b.x(), b.y(), b.width(), b.height())).encode()))
+            self.lines(), (b.x(), b.y(), b.width(), b.height())).encode()))
         self.update()
 
     def boundingRect(self):
@@ -1560,10 +2334,11 @@ class TextItem(QGraphicsItem):
             value = self.canvas.locked(self, value)
         elif change == QGraphicsItem.ItemPositionHasChanged:
             self.m["pos"] = [_r1(self.x()), _r1(self.y())]
+            self.canvas.text_moved(self)
         return super().itemChange(change, value)
 
     def svg_elements(self):
-        return [text_svg(self.m["text"], self.x(), self.y(), self.SIZE)]
+        return self.lines(self.x(), self.y())
 
 
 class ArrowItem(QGraphicsItem):
@@ -1720,6 +2495,7 @@ class CanvasView(QGraphicsView):
         self.tool, self.undo_stack, self.redo_stack = "select", [], []
         self._entries, self._new, self._before, self._building = {}, None, None, False
         self._home = True  # next rebuild scrolls to the top-left of the drawing
+        self._following = False  # moving texts along with their molecule
 
     # ---- state
     def snapshot(self):
@@ -1797,10 +2573,15 @@ class CanvasView(QGraphicsView):
             self.scene().addItem(it)
             self.arrows.append(it)
         for m in self.state["texts"]:
+            if m.get("mol") is not None and m["mol"] not in self.mols:
+                m.pop("mol")  # its molecule is gone: the text stays where it was
+                m.pop("off", None)
             it = TextItem(self, m)
             self.scene().addItem(it)
             self.texts.append(it)
         self._building = False
+        for it in self.mols.values():
+            self.follow(it)
         r = self.scene().itemsBoundingRect()
         self.scene().setSceneRect(r.adjusted(-400, -300, 1200, 900))
         if keep is not None:  # re-render: the view stays where it was
@@ -1826,8 +2607,12 @@ class CanvasView(QGraphicsView):
         rows centred vertically, GAP apart."""
         if not items:
             return
-        placed = [it.sceneBoundingRect() for it in self.mols.values() if it not in items]
-        y = max(r.bottom() for r in placed) + 20.0 if placed else 0.0
+        placed = [it.sceneBoundingRect().bottom() for it in self.mols.values() if it not in items]
+        keys = {it.key for it in items}
+        placed += [m["pos"][1] + style_font() * (0.5 + 1.25 * m["text"].count("\n"))
+                   for m in self.state["texts"]  # the texts below molecules already there
+                   if m.get("mol") in self.state["pos"] and m.get("mol") not in keys]
+        y = max(placed) + 20.0 if placed else 0.0
         width = width or max(500.0, self.viewport().width() / max(self.transform().m11(), 0.1) - 40)
         row, x = [], 0.0
 
@@ -1880,6 +2665,66 @@ class CanvasView(QGraphicsView):
         for a in self.arrows:
             if item.key in (a.m["a"].get("key"), a.m["b"].get("key")):
                 a.refresh()
+        self.follow(item)
+
+    @staticmethod
+    def _anchor(item):
+        r = item.sceneBoundingRect()
+        return r.center().x(), r.bottom()
+
+    def follow(self, item):
+        """Put the texts attached to a molecule at their place below it."""
+        if self._building:
+            return
+        ax, ay = self._anchor(item)
+        self._following = True
+        try:
+            for t in self.texts:
+                if t.m.get("mol") == item.key and t.m.get("off"):
+                    t.setPos(ax + t.m["off"][0], ay + t.m["off"][1])
+        finally:
+            self._following = False
+
+    def text_moved(self, t):
+        """A text moved by the user: a text attached to a molecule keeps its new offset."""
+        it = self.mols.get(t.m.get("mol"))
+        if it is not None and not self._following and not self._building:
+            ax, ay = self._anchor(it)
+            t.m["off"] = [_r1(t.x() - ax), _r1(t.y() - ay)]
+
+    def attached(self, t):
+        """True if t follows a molecule that is selected too (moved with it)."""
+        it = self.mols.get(t.m.get("mol")) if isinstance(t, TextItem) else None
+        return it is not None and it.isSelected()
+
+    def text_below(self, key, text, tag):
+        """Put text (lines, canvas markup) below a molecule, attached to it.
+        Replaces the earlier text with the same tag; empty text removes it."""
+        item = self.mols.get(key)
+        if item is None:
+            return False
+        before = self.snapshot()
+        old = next((t for t in self.texts if t.m.get("mol") == key and t.m.get("tag") == tag), None)
+        if old is not None:
+            if text:
+                old.m["text"] = text
+                old.refresh()
+            else:
+                self.remove_text(old)
+        elif text:
+            ax, ay = self._anchor(item)
+            low = ay
+            for t in self.texts:
+                if t.m.get("mol") == key:
+                    low = max(low, t.sceneBoundingRect().bottom())
+            off = [0.0, _r1(low - ay + style_font() * 1.4)]
+            m = {"text": text, "pos": [_r1(ax), _r1(ay + off[1])], "mol": key, "off": off, "tag": tag}
+            self.state["texts"].append(m)
+            t = TextItem(self, m)
+            self.scene().addItem(t)
+            self.texts.append(t)
+        self.push_undo(before)
+        return True
 
     def make_room(self, a, length=50.0):
         """An arrow between two molecules that (almost) touch has no room:
@@ -1903,7 +2748,7 @@ class CanvasView(QGraphicsView):
             lo, hi = dr.left(), dr.right()
             far = (lambda r: r.top() >= dr.top() - 1) if sign > 0 else (lambda r: r.bottom() <= dr.bottom() + 1)
             band = lambda r: r.right() > lo and r.left() < hi
-        for it in list(self.mols.values()) + self.texts:
+        for it in list(self.mols.values()) + [t for t in self.texts if t.m.get("mol") is None]:
             r = it.sceneBoundingRect()
             if it is dst or (it is not src and far(r) and band(r)):
                 it.moveBy(need * sign if horiz else 0.0, 0.0 if horiz else need * sign)
@@ -2375,7 +3220,7 @@ class CanvasView(QGraphicsView):
             if isinstance(it, ArrowItem):
                 self.shift_arrow(it.m, dx, dy)
                 it.refresh()
-            else:
+            elif not self.attached(it):
                 it.moveBy(dx, dy)
         self.push_undo(before)
 
@@ -2399,7 +3244,8 @@ class CanvasView(QGraphicsView):
     def align(self, axis):
         """Line up the selected molecules/texts on their mean centre:
         axis 'h' = same height (a row), 'v' = same x (a column)."""
-        its = [it for it in self.scene().selectedItems() if not isinstance(it, ArrowItem)]
+        its = [it for it in self.scene().selectedItems()
+               if not isinstance(it, ArrowItem) and not self.attached(it)]
         if len(its) < 2:
             self.message("Select two or more molecules to align")
             return
@@ -2583,7 +3429,8 @@ class PropertyBar(QWidget):
         self.g_arrow = group((QLabel("Arrow"), 0), (self.kind, 0), (QLabel("Above"), 0),
                              (self.above, 1), (QLabel("Below"), 0), (self.below, 1))
         self.text = QLineEdit()
-        self.text.setPlaceholderText("type the text: _2 subscript, ^+ superscript; Enter when done")
+        self.text.setPlaceholderText("type the text: _2 subscript, ^+ superscript, | new line; "
+                                     "Enter when done")
         self.g_text = group((QLabel("Text"), 0), (self.text, 1))
         self.angle = QDoubleSpinBox()
         self.angle.setRange(-360.0, 360.0)
@@ -2647,7 +3494,7 @@ class PropertyBar(QWidget):
             self.above.setEnabled(not curved)
             self.below.setEnabled(not curved)
         if self.titem is not None:
-            self.text.setText(self.titem.m["text"])
+            self.text.setText(self.titem.m["text"].replace("\n", " | "))
         self._loading = False
         self.g_arrow.setVisible(self.arrow is not None)
         self.g_text.setVisible(self.titem is not None)
@@ -2695,6 +3542,8 @@ class PropertyBar(QWidget):
     def _text(self, t):
         if self._loading or self.titem is None:
             return
+        if "|" in t:  # | starts a new line (\| is a |)
+            t = "\n".join(p.strip() for p in re.split(r"(?<!\\)\|", t))
         self.titem.m["text"] = t
         self.titem.refresh()
 
@@ -2707,7 +3556,7 @@ class PropertyBar(QWidget):
             self.titem = None
             self.v.remove_text(it)
         else:
-            it.m["text"] = it.m["text"].strip()
+            it.m["text"] = "\n".join(p.strip() for p in it.m["text"].strip().split("\n") if p.strip())
             it.refresh()
         self._commit()
         self._busy = False
@@ -2858,11 +3707,550 @@ class CanvasPanel(QWidget):
         self.actions[key].setChecked(True)
 
 
+class Job(QThread):
+    """Runs fn() off the GUI thread: done(result, error text)."""
+    done = Signal(object, str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self.fn(), "")
+        except Exception as e:  # noqa: BLE001
+            self.done.emit(None, str(e))
+
+
+def escape_markup(t):
+    """Plain text -> canvas text markup that shows it as it is (_ ^ | kept)."""
+    return t.replace("\\", "\\\\").replace("_", "\\_").replace("^", "\\^").replace("|", "\\|")
+
+
+class SpectrumPlot(QWidget):
+    """Stick spectrum: m/z against % of the highest peak, the larger peaks labelled."""
+
+    def __init__(self, height=120):
+        super().__init__()
+        self.peaks, self.title, self.digits, self.hot = [], "", 4, set()
+        self.setMinimumHeight(height)
+
+    def set_peaks(self, peaks, title="", digits=4, hot=()):
+        self.peaks, self.title, self.digits, self.hot = list(peaks), title, digits, set(hot)
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("white"))
+        f = p.font()
+        f.setPointSizeF(7.5)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        left, right, top, bottom = 8.0, 8.0, 26.0, 18.0
+        w, h = self.width() - left - right, self.height() - top - bottom
+        p.setPen(QColor("#777"))
+        p.drawText(QPointF(left, 11.0), self.title)
+        if not self.peaks or w < 20 or h < 10:
+            return
+        lo = min(m for m, _ in self.peaks)
+        hi = max(m for m, _ in self.peaks)
+        pad = max(1.0, (hi - lo) * 0.06)
+        lo, hi = lo - pad, hi + pad
+        x = lambda m: left + (m - lo) / (hi - lo) * w
+        base = top + h
+        p.setPen(QPen(QColor("#999"), 1))
+        p.drawLine(QPointF(left, base), QPointF(left + w, base))
+        p.setPen(QColor("#777"))
+        p.drawText(QPointF(left, base + 13), _num(round(lo, 1), 1))
+        t = _num(round(hi, 1), 1)
+        p.drawText(QPointF(left + w - fm.horizontalAdvance(t), base + 13), t)
+        taken = []
+        for k, (m, i) in sorted(enumerate(self.peaks), key=lambda t: -t[1][1]):
+            hot = k in self.hot
+            p.setPen(QPen(_BLUE if hot else QColor("black"), 2 if hot else 1.4))
+            xx = x(m)
+            p.drawLine(QPointF(xx, base), QPointF(xx, base - h * i / 100.0))
+            lab = "%.*f" % (self.digits, m)
+            lw = fm.horizontalAdvance(lab)
+            span = (xx - lw / 2 - 2, xx + lw / 2 + 2)
+            if i >= 2.0 and all(span[1] < a or span[0] > b for a, b in taken):
+                taken.append(span)
+                p.setPen(_BLUE if hot else QColor("#333"))
+                p.drawText(QPointF(xx - lw / 2, base - h * i / 100.0 - 3), lab)
+
+
+class PropertiesPanel(QWidget):
+    """Properties of the selected molecule (RDKit, and PubChem on request),
+    its ions, isotope pattern, candidate fragments and PubChem's reference
+    mass spectra. Checked properties, the HRMS line or a peak list can be
+    put below the molecule on the canvas."""
+
+    def __init__(self, canvas, add_line, message):
+        super().__init__()
+        self.canvas, self.add_line, self.message = canvas, add_line, message
+        self.key = self.mol = self.smi = None
+        self.checked = {"Formula", "Molecular weight (g/mol)"}
+        self.ions, self.frags, self.spectra, self.assigned = [], [], [], []
+        self._jobs, self._loading = [], False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.head = QLabel("Select a molecule on the canvas (or a tile)")
+        self.head.setWordWrap(True)
+        self.head.setStyleSheet("font-weight: bold;")
+        lay.addWidget(self.head)
+        tabs = QTabWidget()
+        lay.addWidget(tabs, 1)
+
+        # ---- properties
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(2, 4, 2, 2)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filter, e.g. logp, mass, melting")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(self._filter)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Property", "Value"])
+        self.tree.setColumnWidth(0, 170)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setToolTip("Tick what to put below the molecule. Double-click a value to edit\n"
+                             "it first (e.g. to keep one of several melting points)")
+        self.tree.itemChanged.connect(self._item_changed)
+        self.tree.itemDoubleClicked.connect(self._edit_value)
+        b_pub = QPushButton("Fetch from PubChem")
+        b_pub.setToolTip("Sends the structure (InChIKey, or SMILES) to pubchem.ncbi.nlm.nih.gov and\n"
+                         "adds its computed properties, CAS number, synonyms, experimental data\n"
+                         "(m.p., b.p., density, solubility, pKa, ...) and GHS safety data")
+        b_pub.clicked.connect(self.fetch_pubchem)
+        self.b_pub = b_pub
+        b_paste = QPushButton("Paste below molecule")
+        b_paste.setToolTip("Put the ticked properties below the molecule on the canvas, one per\n"
+                           "line. The text moves with the molecule; pasting again replaces it")
+        b_paste.clicked.connect(self.paste_props)
+        b_copy = QPushButton("Copy")
+        b_copy.setToolTip("Copy the ticked properties (all, if none is ticked) as tab-separated text")
+        b_copy.clicked.connect(self.copy_props)
+        row = QHBoxLayout()
+        row.addWidget(b_pub)
+        row.addWidget(b_paste, 1)
+        row.addWidget(b_copy)
+        v.addWidget(self.filter)
+        v.addWidget(self.tree, 1)
+        v.addLayout(row)
+        tabs.addTab(w, "Properties")
+
+        # ---- mass spectrometry
+        ms = QSplitter(Qt.Vertical)
+        top = QWidget()
+        tv = QVBoxLayout(top)
+        tv.setContentsMargins(2, 4, 2, 2)
+        r = QHBoxLayout()
+        self.ion = QComboBox()
+        self.ion.currentIndexChanged.connect(self._ion_changed)
+        b_hrms = QPushButton("Paste HRMS line")
+        b_hrms.setToolTip("Put 'HRMS (ESI) m/z: [M + H]+ calcd for ... ' below the molecule")
+        b_hrms.clicked.connect(self.paste_hrms)
+        r.addWidget(QLabel("Ion"))
+        r.addWidget(self.ion, 1)
+        r.addWidget(b_hrms)
+        tv.addLayout(r)
+        self.ion_info = QLabel()
+        self.ion_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.ion_info.setWordWrap(True)
+        tv.addWidget(self.ion_info)
+        self.iso_plot = SpectrumPlot(110)
+        tv.addWidget(self.iso_plot, 1)
+        ms.addWidget(top)
+
+        mid = QWidget()
+        mv = QVBoxLayout(mid)
+        mv.setContentsMargins(2, 2, 2, 2)
+        lab = QLabel("Candidate fragments: bond cleavages, McLafferty, retro-Diels–Alder and "
+                     "common losses. Rule-based, for assigning peaks: no intensities")
+        lab.setWordWrap(True)
+        lab.setStyleSheet("color: #666;")
+        mv.addWidget(lab)
+        self.frag_tree = QTreeWidget()
+        self.frag_tree.setHeaderLabels(["m/z", "Ion", "How"])
+        self.frag_tree.setRootIsDecorated(False)
+        self.frag_tree.setColumnWidth(0, 72)
+        self.frag_tree.setColumnWidth(1, 80)
+        self.frag_tree.setToolTip("Select a fragment to mark its atoms on the canvas")
+        self.frag_tree.itemSelectionChanged.connect(self._frag_selected)
+        mv.addWidget(self.frag_tree, 1)
+        self.b_add = QPushButton("Add fragment to the editor")
+        self.b_add.setToolTip("Adds the selected fragment ion (simple cleavages) as a new line,\n"
+                              "so it can be drawn, e.g. in a fragmentation scheme")
+        self.b_add.clicked.connect(self.add_fragment)
+        mv.addWidget(self.b_add)
+        ms.addWidget(mid)
+
+        bot = QWidget()
+        bv = QVBoxLayout(bot)
+        bv.setContentsMargins(2, 2, 2, 2)
+        r = QHBoxLayout()
+        b_spec = QPushButton("Reference spectra")
+        b_spec.setToolTip("Fetch the experimental mass spectra PubChem holds for this compound\n"
+                          "(GC-MS, LC-MS, MS/MS; five highest peaks each) and assign their peaks")
+        b_spec.clicked.connect(self.fetch_spectra)
+        self.b_spec = b_spec
+        self.spec = QComboBox()
+        self.spec.currentIndexChanged.connect(self._spectrum)
+        r.addWidget(b_spec)
+        r.addWidget(self.spec, 1)
+        bv.addLayout(r)
+        self.spec_plot = SpectrumPlot(100)
+        bv.addWidget(self.spec_plot, 1)
+        self.peak_tree = QTreeWidget()
+        self.peak_tree.setHeaderLabels(["m/z", "%", "Assignment"])
+        self.peak_tree.setRootIsDecorated(False)
+        self.peak_tree.setColumnWidth(0, 72)
+        self.peak_tree.setColumnWidth(1, 36)
+        self.peak_tree.itemSelectionChanged.connect(self._peak_selected)
+        bv.addWidget(self.peak_tree, 1)
+        b_peaks = QPushButton("Paste peak list below molecule")
+        b_peaks.setToolTip("Put 'MS (EI) m/z (%): ...' with these reference peaks below the molecule")
+        b_peaks.clicked.connect(self.paste_peaks)
+        bv.addWidget(b_peaks)
+        ms.addWidget(bot)
+        ms.setSizes([170, 260, 260])
+        tabs.addTab(ms, "Mass spec")
+        self.tabs = tabs
+        self.setMinimumWidth(260)
+
+    # ---- which molecule
+    def set_mol(self, key, mol):
+        """Show a molecule (key = its canvas key), or nothing (mol None)."""
+        smi = Chem.MolToSmiles(mol) if mol is not None else None
+        if key == self.key and smi == self.smi:
+            self.mol = mol  # same molecule, new object (after a render)
+            return
+        self._unmark()
+        self.key, self.mol, self.smi = key, mol, smi
+        self.spectra = []
+        self.spec.blockSignals(True)
+        self.spec.clear()
+        self.spec.blockSignals(False)
+        self.spec_plot.set_peaks([])
+        self.peak_tree.clear()
+        if mol is None:
+            self.head.setText("Select a molecule on the canvas (or a tile)")
+            self.tree.clear()
+            self.frag_tree.clear()
+            self.ion.clear()
+            self.iso_plot.set_peaks([])
+            self.ion_info.setText("")
+            return
+        self.head.setText("%s   %s" % (key, formula_text(_atom_counts(mol), Chem.GetFormalCharge(mol))))
+        self._fill_props()
+        self.ions = mol_ions(mol)
+        self.ion.blockSignals(True)
+        self.ion.clear()
+        for lab, ion, z, rad, src in self.ions:
+            self.ion.addItem("%s  %s" % (plain(lab), formula_text(ion, z, rad)))
+        self.ion.setCurrentIndex(1 if len(self.ions) > 1 else 0)
+        self.ion.blockSignals(False)
+        self._ion_changed()
+
+    def from_canvas(self):
+        try:
+            sel = [it for it in self.canvas.scene().selectedItems()
+                   if isinstance(it, MolItem) and it.mol is not None]
+        except RuntimeError:  # closing down
+            return
+        if len(sel) == 1:
+            self.set_mol(sel[0].key, sel[0].mol)
+
+    def after_render(self):
+        """The editor was drawn again: follow the molecule shown, if it is still there."""
+        if self.key is not None:
+            self.set_mol(self.key, self.canvas.molobjs.get(self.key))
+
+    # ---- properties
+    def _fill_props(self):
+        self._loading = True
+        self.tree.clear()
+        self.groups = {}
+        for group, name, value, paste in rdkit_properties(self.mol):
+            self._row(group, name, value, paste, [])
+        rec = _PUBCHEM_CACHE.get(self.smi)
+        if rec:
+            self._add_pubchem(rec)
+        for k in range(self.tree.topLevelItemCount()):
+            g = self.tree.topLevelItem(k)
+            g.setExpanded(not g.text(0).startswith("All RDKit"))
+        self._loading = False
+        self._filter(self.filter.text())
+
+    def _row(self, group, name, value, paste, values):
+        g = self.groups.get(group)
+        if g is None:
+            g = self.groups[group] = QTreeWidgetItem(self.tree, [group])
+            g.setFirstColumnSpanned(True)
+            g.setFlags(Qt.ItemIsEnabled)
+            f = g.font(0)
+            f.setBold(True)
+            g.setFont(0, f)
+            g.setExpanded(True)
+        it = QTreeWidgetItem(g, [name, value])
+        it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+        it.setCheckState(0, Qt.Checked if self._ck(group, name) in self.checked or name in self.checked
+                         else Qt.Unchecked)
+        it.setData(0, Qt.UserRole, paste)
+        it.setData(1, Qt.UserRole, value)
+        it.setToolTip(1, "\n".join(values[:25]) if len(values) > 1 else value)
+        return it
+
+    @staticmethod
+    def _ck(group, name):
+        return "%s/%s" % (group, name)
+
+    def _add_pubchem(self, rec):
+        for group, name, value, paste, values in rec["rows"]:
+            self._row(group, name, value, paste, values)
+
+    def _filter(self, t):
+        t = t.strip().lower()
+        for k in range(self.tree.topLevelItemCount()):
+            g = self.tree.topLevelItem(k)
+            shown = 0
+            for j in range(g.childCount()):
+                it = g.child(j)
+                hide = bool(t) and t not in it.text(0).lower() and t not in it.text(1).lower()
+                it.setHidden(hide)
+                shown += not hide
+            g.setHidden(shown == 0)
+            if t and shown:
+                g.setExpanded(True)
+
+    def _item_changed(self, it, col):
+        if self._loading or it.parent() is None:
+            return
+        key = self._ck(it.parent().text(0), it.text(0))
+        if col == 0:
+            if it.checkState(0) == Qt.Checked:
+                self.checked.add(key)
+            else:
+                self.checked.discard(key)
+                self.checked.discard(it.text(0))
+
+    def _edit_value(self, it, col):
+        if it.parent() is not None and col == 1:
+            it.setFlags(it.flags() | Qt.ItemIsEditable)
+            self.tree.editItem(it, 1)
+
+    def _ticked(self):
+        out = []
+        for k in range(self.tree.topLevelItemCount()):
+            g = self.tree.topLevelItem(k)
+            for j in range(g.childCount()):
+                it = g.child(j)
+                if it.checkState(0) == Qt.Checked:
+                    out.append(it)
+        return out
+
+    def _line(self, it):
+        """The canvas text (markup) of a property row."""
+        paste, orig = it.data(0, Qt.UserRole), it.data(1, Qt.UserRole)
+        if paste and "{}" in paste:  # a template for the (possibly edited) value
+            return paste.replace("{}", escape_markup(it.text(1)))
+        if paste and it.text(1) == orig:
+            return paste
+        return escape_markup("%s: %s" % (it.text(0), it.text(1)))
+
+    def _need_canvas(self):
+        if self.mol is None:
+            self.message("Select a molecule first")
+            return False
+        if self.key not in self.canvas.mols:
+            self.message("%s is not on the canvas" % self.key)
+            return False
+        return True
+
+    def paste_props(self):
+        if not self._need_canvas():
+            return
+        lines = [self._line(it) for it in self._ticked()]
+        if not lines:
+            self.message("Tick the properties to paste first")
+            return
+        self.canvas.text_below(self.key, "\n".join(lines), "props")
+
+    def copy_props(self):
+        its = self._ticked()
+        if not its:
+            its = [self.tree.topLevelItem(k).child(j) for k in range(self.tree.topLevelItemCount())
+                   for j in range(self.tree.topLevelItem(k).childCount())]
+        QApplication.clipboard().setText("\n".join("%s\t%s" % (it.text(0), it.text(1)) for it in its))
+        self.message("Copied %d properties" % len(its))
+
+    # ---- network
+    def _run(self, fn, done, button):
+        smi = self.smi
+        job = Job(fn)
+        button.setEnabled(False)
+
+        def finish(res, err):
+            button.setEnabled(True)
+            if job in self._jobs:
+                self._jobs.remove(job)
+            if smi == self.smi:  # still the same molecule
+                done(res, err)
+
+        job.done.connect(finish)
+        self._jobs.append(job)
+        job.start()
+
+    def fetch_pubchem(self):
+        if self.mol is None:
+            self.message("Select a molecule first")
+            return
+        mol = Chem.Mol(self.mol)
+
+        def done(rec, err):
+            if err:
+                self.message("PubChem: %s" % err)
+                return
+            self._fill_props()
+            self.message("PubChem CID %d: %d entries added" % (rec["cid"], len(rec["rows"])))
+
+        self.message("Asking PubChem ...")
+        self._run(lambda: pubchem_record(mol), done, self.b_pub)
+
+    def fetch_spectra(self):
+        if self.mol is None:
+            self.message("Select a molecule first")
+            return
+        mol = Chem.Mol(self.mol)
+
+        def done(spectra, err):
+            if err:
+                self.message("PubChem: %s" % err)
+                return
+            spectra.sort(key=lambda s: (s["kind"] != "EI", s["title"]))
+            self.spectra = spectra
+            self.spec.clear()
+            for s in spectra:
+                self.spec.addItem(s["title"])
+            self.message("%d reference spectra from PubChem" % len(spectra))
+
+        self.message("Asking PubChem for mass spectra ...")
+        self._run(lambda: pubchem_spectra(mol), done, self.b_spec)
+
+    # ---- mass spectrometry
+    def _ion_changed(self):
+        k = self.ion.currentIndex()
+        if self.mol is None or not 0 <= k < len(self.ions):
+            return
+        lab, ion, z, rad, src = self.ions[k]
+        pat = isotope_pattern(ion, z)
+        mono = ion_mz(ion, z)
+        rel = ", ".join("M+%d %.1f%%" % (round(m - mono), i) for m, i in pat
+                        if round(m - mono) > 0 and i >= 0.5)[:120]
+        self.ion_info.setText("m/z %.4f  (%s)%s" % (mono, formula_text(ion, z, rad),
+                                                     "   " + rel if rel else ""))
+        self.iso_plot.set_peaks(pat, "Isotope pattern of %s" % plain(lab))
+        self.frags = fragment_ions(self.mol, self.ions[k])
+        self._unmark()
+        self.frag_tree.clear()
+        for f in self.frags:
+            it = QTreeWidgetItem(self.frag_tree, ["%.4f" % f["mz"],
+                                                  formula_text(f["formula"], f["charge"], f["radical"]),
+                                                  f["how"]])
+            it.setToolTip(2, f["how"])
+            it.setData(0, Qt.UserRole, f)
+
+    def _mark(self, atoms):
+        if self.key in self.canvas.mols and self.canvas.mols[self.key].mol is self.mol:
+            self.canvas.set_atom_sel(self.key, set(atoms))
+
+    def _unmark(self):
+        if self.key is not None and self.canvas.atom_sel[0] == self.key:
+            self.canvas.set_atom_sel(None, set())
+
+    def _frag_selected(self):
+        its = self.frag_tree.selectedItems()
+        f = its[0].data(0, Qt.UserRole) if its else None
+        self.b_add.setEnabled(bool(f and f["smiles"]))
+        if f is not None and f["atoms"]:
+            self._mark(f["atoms"])
+        else:
+            self._unmark()
+
+    def add_fragment(self):
+        its = self.frag_tree.selectedItems()
+        f = its[0].data(0, Qt.UserRole) if its else None
+        if not f or not f["smiles"]:
+            self.message("Select a simple cleavage fragment (one with a structure) first")
+            return
+        self.add_line("%s  m/z %.4f" % (f["smiles"], f["mz"]))
+
+    def paste_hrms(self):
+        k = self.ion.currentIndex()
+        if self._need_canvas() and 0 <= k < len(self.ions):
+            self.canvas.text_below(self.key, hrms_line(*self.ions[k]), "hrms")
+
+    def _spectrum(self):
+        k = self.spec.currentIndex()
+        self.peak_tree.clear()
+        if not 0 <= k < len(self.spectra) or self.mol is None:
+            self.spec_plot.set_peaks([])
+            return
+        s = self.spectra[k]
+        nominal = all(abs(m - round(m, 1)) < 1e-9 for m, _ in s["peaks"])
+        ion = ion_for(self.mol, s["precursor"])
+        self.assigned = assign_peaks(sorted(s["peaks"]), fragment_ions(self.mol, ion), ion, nominal)
+        hot = []
+        for j, (mz, inten, fr, sf) in enumerate(self.assigned):
+            if fr:
+                f = fr[0]
+                txt = "%s  %s" % (formula_text(f["formula"], f["charge"], f["radical"]), f["how"])
+                hot.append(j)
+            elif sf:
+                fm, err = sf[0]
+                txt = "%s (%+.1f mDa), formula only" % (formula_text(fm, ion[2]), err * 1000)
+            else:
+                txt = "not assigned"
+            it = QTreeWidgetItem(self.peak_tree, [("%.1f" if nominal else "%.4f") % mz,
+                                                  "%.0f" % inten, txt])
+            it.setToolTip(2, "\n".join(
+                ["%.4f %s  %s" % (f["mz"], formula_text(f["formula"], f["charge"], f["radical"]),
+                                  f["how"]) for f in fr[:6]]
+                + ["%s (%+.1f mDa)" % (formula_text(fm, ion[2]), e * 1000) for fm, e in sf])
+                + "\n\n" + s["info"][:400])
+            it.setData(0, Qt.UserRole, fr[0] if fr else None)
+        self.spec_plot.set_peaks(sorted(s["peaks"]), "%s (PubChem %s)" % (s["title"], s["id"]),
+                                 1 if nominal else 4, hot)
+
+    def _peak_selected(self):
+        its = self.peak_tree.selectedItems()
+        f = its[0].data(0, Qt.UserRole) if its else None
+        if f is not None and f["atoms"]:
+            self._mark(f["atoms"])
+        else:
+            self._unmark()
+
+    def paste_peaks(self):
+        k = self.spec.currentIndex()
+        if not self._need_canvas():
+            return
+        if not 0 <= k < len(self.spectra):
+            self.message("Fetch the reference spectra and pick one first")
+            return
+        s = self.spectra[k]
+        nominal = all(abs(m - round(m, 1)) < 1e-9 for m, _ in s["peaks"])
+        peaks = ", ".join("%s (%.0f)" % (("%.0f" if nominal else "%.4f") % m, i)
+                          for m, i in sorted(s["peaks"], key=lambda t: -t[0]))
+        src = s["kind"]
+        self.canvas.text_below(self.key, "MS (%s) m/z (%%): %s" % (src, peaks), "ms")
+
+
 class MainWindow(QMainWindow):
     def __init__(self, smi_path=None):
         super().__init__()
         self.setWindowTitle("ChemRD")
-        self.resize(1150, 680)
+        self.resize(1440, 760)
         self.results = []  # (name, svg or None, error or None)
         self.tiles = []
         self.selected = None
@@ -3002,10 +4390,16 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.canvas_panel, "Canvas")
         self.tabs.addTab(scroll, "Tiles (errors, stereo badges)")
 
+        say = lambda t: self.statusBar().showMessage(t, 6000)
+        self.props = PropertiesPanel(self.canvas, self.add_line, say)
+        self.canvas.scene().selectionChanged.connect(self.props.from_canvas)
+
         split = QSplitter()
         split.addWidget(left)
         split.addWidget(self.tabs)
-        split.setSizes([360, 790])
+        split.addWidget(self.props)
+        split.setStretchFactor(1, 1)
+        split.setSizes([330, 760, 350])
         central = QWidget()
         cv = QVBoxLayout(central)
         cv.setContentsMargins(0, 0, 0, 0)
@@ -3183,6 +4577,7 @@ class MainWindow(QMainWindow):
                              svg, molobj.get(j)))
         self.canvas.cip = self.cip.isChecked()
         self.canvas.set_items(keys)
+        self.props.after_render()
 
         if core_ok:
             nbad = sum(1 for r in self.results if r[1] is None)
@@ -3280,6 +4675,15 @@ class MainWindow(QMainWindow):
             self.selected.set_selected(False)
         self.selected = tile
         tile.set_selected(True)
+        if self.canvas.molobjs.get(tile.name) is not None:
+            self.props.set_mol(tile.name, self.canvas.molobjs[tile.name])
+
+    def add_line(self, line):
+        """Append a molecule line to the editor and draw."""
+        t = self.editor.toPlainText().rstrip("\n")
+        self.editor.setPlainText(t + "\n" + line + "\n")
+        self.render()
+        self.statusBar().showMessage("Added to the editor: " + line, 5000)
 
     def _to_clipboard(self, svg, label):
         mime = QMimeData()
@@ -3396,6 +4800,26 @@ def selftest():
     win.render()
     ok = ok and all(r[1] for r in win.results) and 'font-size="6"' in win.results[2][1]
     win.style.setCurrentText("ACS 1996")
+    win.render()
+    cv.scene().clearSelection()  # properties panel: a molecule's data, pasted below it
+    cv.mols["acetic_acid"].setSelected(True)
+    p = win.props
+    ok = ok and p.key == "acetic_acid" and p.tree.topLevelItemCount() >= 6
+    cv.load_state({})
+    cv.rebuild()
+    p.paste_props()
+    t = next((x for x in cv.texts if x.m.get("mol") == "acetic_acid"), None)
+    ok = ok and t is not None and t.m["text"].startswith("C_2H_4O_2\nMW 60.05")
+    if t is not None:
+        y0 = t.y()
+        cv.mols["acetic_acid"].moveBy(0, 30)
+        ok = ok and abs(t.y() - y0 - 30) < 0.01
+    m = Chem.MolFromSmiles("CC(=O)Oc1ccccc1C(=O)O")  # aspirin: [M+H]+ 181.0495, ketene loss
+    ion = next(i for i in mol_ions(m) if i[0] == "[M + H]^+")
+    ok = ok and abs(ion_mz(ion[1], ion[2]) - 181.0495) < 1e-4
+    ok = ok and abs(isotope_pattern(ion[1], ion[2])[1][1] - 10.0) < 0.3
+    fr = fragment_ions(m, mol_ions(m)[0])
+    ok = ok and any(abs(f["mz"] - 138.0311) < 1e-3 for f in fr)
     print("selftest:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
