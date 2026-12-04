@@ -5,6 +5,11 @@
 Everything ChemRD draws comes from the editor on the left: one item per line,
 written as text. This page covers what you can write there.
 
+The editor starts empty. **Example**, above the editor, swaps your text and
+canvas for an example of molecules, schemes and branches with the syntax
+explained in comments; press it again to get your own work back. Changes
+made to the example are not kept, and opening a file ends the example.
+
 - [Molecules](#molecules)
 - [Reaction schemes](#reaction-schemes)
 - [Branched schemes](#branched-schemes)
@@ -128,6 +133,38 @@ conditions, and canvas texts.
   Inkscape.
 - The [symbol bar](canvas.md#symbol-bar) at the bottom of the window types
   °, Δ, hν, ‡, Greek letters and more.
+
+## LaTeX in text
+
+For anything the markup above cannot do, write LaTeX math between `l"` and
+`"`. It can be mixed with normal text and markup on the same line:
+
+| You type | You get |
+|----------|---------|
+| `l"\Delta G^\circ_{298}" = -45 kJ mol^{-1}` | Δ*G*°₂₉₈ = −45 kJ mol⁻¹ |
+| `l"k = \frac{k_B T}{h} e^{-\Delta G^\ddagger/RT}"` | the Eyring equation, with a real fraction |
+| `l"\mathrm{TOF} = 120\,\mathrm{h}^{-1}"` | upright TOF and h with a thin space |
+| `l"\alpha,\beta"-unsaturated` | α,β-unsaturated |
+
+- Everything inside `l"..."` is math mode, as between `$...$` in LaTeX:
+  letters are italic (use `\mathrm{...}` for upright), and spaces are
+  ignored (use `\,` or `\ `).
+- It is typeset by matplotlib's *mathtext*, which needs no LaTeX installation
+  but understands only the common subset of LaTeX math: Greek letters,
+  sub/superscripts, `\frac`, `\sqrt`, `\sum`, accents, arrows, `\mathrm`,
+  `\mathbf` and most symbols. There is no `\usepackage`, `\ce{}` (mhchem) or
+  matrix environment.
+- The math font is Arial when matplotlib can find it, otherwise DejaVu Sans.
+- LaTeX is drawn as outlines (`<path>`), not as `<text>`, so in Inkscape it
+  scales and recolours but cannot be retyped.
+- LaTeX that mathtext cannot read is shown as typed, `l"..."` included, so a
+  mistake is easy to spot.
+- `l"` only starts LaTeX after a space or punctuation, so `Cl"` is not
+  affected. In a canvas text, `|` inside `l"..."` is part of the LaTeX, not
+  a new line. In scheme conditions, LaTeX cannot contain `;`, `|` or `]`,
+  which separate the conditions.
+- It needs the `matplotlib` package (see [Installation](installation.md));
+  without it `l"..."` is shown as typed.
 
 ## Ions, radicals, salts and small molecules
 

@@ -16,13 +16,14 @@
 
 | Part | Function | Guide |
 |------|----------|-------|
-| Editor | One molecule or scheme per line. | [Writing molecules and schemes](input.md) |
+| Editor | One molecule or scheme per line; starts empty. | [Writing molecules and schemes](input.md) |
+| Example button | Shows an example; press again to return to your work. | [Writing molecules and schemes](input.md) |
 | PubChem field | Add compounds by name or CAS number. | [Adding compounds](input.md#adding-compounds-from-pubchem) |
 | Canvas tab | All drawings on one canvas, with arrows and text. | [The canvas](canvas.md) |
 | Tiles tab | One tile per line, with errors and stereo badges. | [Stereochemistry](input.md#stereochemistry) |
 | Property bar | Edits the selected arrow, text, or rotation. | [The property bar](canvas.md#the-property-bar) |
 | Tool palette | Draw, Structure and Layout tools. | [The tool palette](canvas.md#the-tool-palette) |
-| Properties panel | Properties and mass spectra of the selected molecule. | [Properties and mass spectra](properties.md) |
+| Properties button and panel | Top right of the canvas: shows or hides the properties and mass spectra of the selected molecule (hidden at start). | [Properties and mass spectra](properties.md) |
 | Symbol bar | Types °, °C, Δ, Greek letters ... at the cursor. | [Symbol bar](canvas.md#symbol-bar) |
 | Status bar | Messages, counts of items and errors. | |
 
@@ -69,7 +70,7 @@ bar. An error never stops the other lines from drawing.
 | Positions or edits were lost after editing a line | They belong to the molecule's name (edits also to its SMILES). Renaming or changing the SMILES starts fresh. |
 | A structure overlaps itself after rotating part of it | Select those atoms and press **Clean up**, or **Reset**. |
 | "branch: no species ... earlier in this scheme" | The branch line must name a species of the scheme above it, by its name or SMILES, spelled exactly. |
-| The properties panel is empty | Select exactly one molecule. Species inside text schemes cannot be shown; put the molecule on its own line. |
+| The properties panel is missing or empty | Press **Properties** (top right of the canvas). Select exactly one molecule. Species inside text schemes cannot be shown; put the molecule on its own line. |
 | PubChem: "no connection" | No internet, or a proxy/firewall blocking pubchem.ncbi.nlm.nih.gov. |
 | PubChem: "not in PubChem" | PubChem has no compound with exactly this structure (stereo and charge included). |
 | Paste into a Windows program fails from WSL | See [Clipboard on WSL](output.md#clipboard-on-wsl); use Export. |
@@ -79,8 +80,11 @@ bar. An error never stops the other lines from drawing.
 
 **Drawing**
 
-- Molecules are added, removed and changed only in the editor; the canvas
-  edits drawings, not structures (no bond or atom tools).
+- Molecules are added and removed only in the editor. The canvas can change
+  bonds, delete atoms, move H⁺ and set charges, but it cannot add new atoms
+  or elements (write them in the editor) and does not draw from scratch.
+- An edited structure is drawn kekulized; E/Z and stereocentres next to an
+  edit may be lost.
 - No Fischer or Haworth projections, only skeletal formulas.
 - Organometallic and coordination compounds use RDKit's generic layout and
   may need tidying by hand.

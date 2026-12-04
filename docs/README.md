@@ -21,6 +21,7 @@
 | add a side route to a scheme | [Branched schemes](input.md#branched-schemes) |
 | draw an equilibrium, retrosynthetic or curved arrow | [Arrows](canvas.md#arrows) |
 | draw a mechanism with lone pairs and electron-pushing arrows | [Editing structures](canvas.md#editing-structures), [Arrows](canvas.md#arrows) |
+| remove a proton, make an enolate, change or join bonds | [Changing bonds, atoms and charges](canvas.md#changing-bonds-atoms-and-charges-mechanisms) |
 | turn one substituent, or a whole molecule | [Editing structures](canvas.md#editing-structures) |
 | make a figure for Nature, RSC or Wiley | [Journal styles](journal-styles.md) |
 | put MW, CAS, m.p. under a structure | [Pasting properties](properties.md#pasting-properties-below-a-molecule) |

@@ -28,7 +28,7 @@ from rdkit.Chem.Draw import rdMolDraw2D
 import re
 from PySide6.QtGui import (
     QShortcut, QKeySequence, QAction, QActionGroup, QColor, QIcon, QImage, QPainter,
-    QPainterPath, QPainterPathStroker, QPen, QPixmap,
+    QPainterPath, QPainterPathStroker, QPen, QPixmap, QFont, QFontMetricsF, QTextCursor,
 )
 from PySide6.QtCore import (
     Qt, QTimer, QByteArray, QMimeData, QPointF, QRectF, QSize, QThread, Signal,
@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QFormLayout, QPlainTextEdit, QLineEdit, QComboBox, QPushButton, QLabel,
     QScrollArea, QGridLayout, QFrame, QFileDialog, QDoubleSpinBox, QSpinBox,
     QMessageBox, QCheckBox, QGraphicsItem, QGraphicsScene, QGraphicsView, QStyle,
-    QTabWidget, QGraphicsRectItem, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QTabWidget, QGraphicsRectItem, QGraphicsLineItem, QToolButton, QTreeWidget, QTreeWidgetItem,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtSvgWidgets import QSvgWidget
@@ -210,6 +210,31 @@ def find_species(segs, ref):
             if m2 is not None and Chem.MolToSmiles(m2) == can:
                 return s, i
     return None
+
+
+def line_keys(text):
+    """{canvas key: (line number, name, smiles, angle)} of the molecule lines,
+    keyed as the canvas keys them (a repeated name gets #2, #3 ...)."""
+    out, seen, n, nscheme, last = {}, {}, 0, 0, None
+    for k, raw in enumerate(text.splitlines()):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        is_mol = False
+        if line.startswith(">"):  # a branch: part of the scheme above, else an error
+            if last == "scheme":
+                continue
+            name = "error"
+        elif _ARROW.search(line):
+            nscheme += 1
+            name, last = "scheme_%d" % nscheme, "scheme"
+        else:
+            name, smi, angle = parse_entry(line, n)
+            n, last, is_mol = n + 1, "mol", True
+        seen[name] = seen.get(name, 0) + 1
+        if is_mol:
+            out[name if seen[name] == 1 else "%s#%d" % (name, seen[name])] = (k, name, smi, angle)
+    return out
 
 
 CANVAS_TAG = "#@canvas "
@@ -1405,11 +1430,12 @@ def _svg_once(mol):
     d = rdMolDraw2D.MolDraw2DSVG(-1, -1)
     if mol.GetNumBonds() == 0:  # NH3, H2O, ions...: size as for RDKit's 1.5 bonds
         mbl = 1.5
-    else:  # the molecule's mean bond length, as DrawMoleculeACS1996 does
-        conf = mol.GetConformer()
-        mbl = sum((conf.GetAtomPosition(b.GetBeginAtomIdx())
-                   - conf.GetAtomPosition(b.GetEndAtomIdx())).Length()
-                  for b in mol.GetBonds()) / mol.GetNumBonds() or 1.5
+    else:  # the median bond length (RDKit uses the mean; one long bond, e.g.
+        conf = mol.GetConformer()  # a ring closed on the canvas, would shrink all)
+        ls = sorted((conf.GetAtomPosition(b.GetBeginAtomIdx())
+                     - conf.GetAtomPosition(b.GetEndAtomIdx())).Length() for b in mol.GetBonds())
+        mbl = ls[len(ls) // 2] if len(ls) % 2 else (ls[len(ls) // 2 - 1] + ls[len(ls) // 2]) / 2
+        mbl = mbl or 1.5
     o = d.drawOptions()
     rdMolDraw2D.SetACS1996Mode(o, mbl)
     f = _STYLE["bond"] / mbl
@@ -1559,7 +1585,7 @@ def _carbon_label(a, conf):
     return "C" + hs
 
 
-def render_mol(mol, edit=None, cip=False):
+def render_mol(mol, edit=None, cip=False, hpos=None):
     """A molecule with 2D coordinates -> (svg, [(x, y)] atom positions in it),
     with the canvas edits applied: "coords" (replacement 2D coordinates),
     "hs" (atoms whose H are drawn), "cl" (carbons drawn with their label),
@@ -1573,9 +1599,13 @@ def render_mol(mol, edit=None, cip=False):
         for i, (x, y) in enumerate(xy):
             conf.SetAtomPosition(i, Point3D(x, y, 0.0))
     if cip:
-        annotate_cip(m)
+        try:
+            annotate_cip(m)
+        except Exception:  # noqa: BLE001  an edited structure with a valence error
+            pass
     hs = tuple(i for i in e.get("hs", []) if i < n)
     if hs and m.GetNumConformers():
+        m.UpdatePropertyCache(strict=False)
         m = Chem.AddHs(m, onlyOnAtoms=hs, addCoords=True)
     for i in e.get("cl", []):
         if i < n and m.GetAtomWithIdx(i).GetAtomicNum() == 6 and m.GetNumConformers():
@@ -1594,7 +1624,181 @@ def render_mol(mol, edit=None, cip=False):
         if any(pad):
             svg = _pad_svg(svg, *pad)
             pts = [(x + pad[0], y + pad[1]) for x, y in pts]
+    if hpos is not None:  # the drawn H: (x, y, the atom it is on)
+        hpos.extend((pts[k][0], pts[k][1], m.GetAtomWithIdx(k).GetNeighbors()[0].GetIdx())
+                    for k in range(n, min(len(pts), m.GetNumAtoms()))
+                    if m.GetAtomWithIdx(k).GetDegree())
     return svg, pts[:n]
+
+
+
+# ---------------------------------------------------------------- structure edits
+# A molecule edited on the canvas (bond orders, atoms or H removed, charges,
+# bonds joined) is stored as its own small structure: kekulized, with every
+# atom's H count fixed, so nothing changes behind the user's back.
+STRUCT_TOOLS = ("bond", "erase", "plus", "minus", "proton")
+_BONDS = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
+_EN = {1: 2.20, 5: 2.04, 6: 2.55, 7: 3.04, 8: 3.44, 9: 3.98, 14: 1.90, 15: 2.19, 16: 2.58,
+       17: 3.16, 34: 2.55, 35: 2.96, 53: 2.66}  # Pauling electronegativity
+_MAIN = {5, 6, 7, 8, 9, 14, 15, 16, 17, 33, 34, 35, 52, 53}  # valence rules apply
+
+
+def struct_of(mol):
+    """Molecule -> {"atoms": [[Z, charge, H, chiral tag, radicals, isotope]],
+    "bonds": [[i, j, order]]} (kekulized: orders 1, 2, 3)."""
+    m = Chem.Mol(mol)
+    try:
+        Chem.Kekulize(m, clearAromaticFlags=True)
+    except Exception:  # noqa: BLE001  already kekulized, or not kekulizable
+        pass
+    m.UpdatePropertyCache(strict=False)
+    atoms = [[a.GetAtomicNum(), a.GetFormalCharge(), a.GetTotalNumHs(), int(a.GetChiralTag()),
+              a.GetNumRadicalElectrons(), a.GetIsotope()] for a in m.GetAtoms()]
+    bonds = [[b.GetBeginAtomIdx(), b.GetEndAtomIdx(),
+              {Chem.BondType.DOUBLE: 2, Chem.BondType.TRIPLE: 3}.get(b.GetBondType(), 1)]
+             for b in m.GetBonds()]
+    return {"atoms": atoms, "bonds": bonds}
+
+
+def struct_mol(st, xy=None):
+    """The structure back as a molecule (with 2D coordinates xy if given),
+    sanitized as far as its valences allow."""
+    rw = Chem.RWMol()
+    for z, q, h, chi, rad, iso in st["atoms"]:
+        a = Chem.Atom(int(z))
+        a.SetFormalCharge(int(q))
+        a.SetNumExplicitHs(int(h))
+        a.SetNoImplicit(True)
+        a.SetChiralTag(Chem.ChiralType.values.get(int(chi), Chem.ChiralType.CHI_UNSPECIFIED))
+        a.SetNumRadicalElectrons(int(rad))
+        a.SetIsotope(int(iso))
+        rw.AddAtom(a)
+    for i, j, o in st["bonds"]:
+        rw.AddBond(int(i), int(j), _BONDS.get(int(o), Chem.BondType.SINGLE))
+    m = rw.GetMol()
+    if xy is not None and len(xy) == m.GetNumAtoms():
+        conf = Chem.Conformer(m.GetNumAtoms())
+        for i, (x, y) in enumerate(xy):
+            conf.SetAtomPosition(i, Point3D(float(x), float(y), 0.0))
+        m.AddConformer(conf, assignId=True)
+    m.UpdatePropertyCache(strict=False)
+    try:
+        Chem.SanitizeMol(m)
+    except Exception:  # noqa: BLE001  a valence error: rings and aromaticity only
+        try:
+            Chem.SanitizeMol(m, Chem.SanitizeFlags.SANITIZE_SYMMRINGS
+                             | Chem.SanitizeFlags.SANITIZE_SETCONJUGATION
+                             | Chem.SanitizeFlags.SANITIZE_SETHYBRIDIZATION, catchErrors=True)
+        except Exception:  # noqa: BLE001
+            Chem.FastFindRings(m)
+    return m
+
+
+def valence_ok(atom):
+    """Bonds + H + radicals match an allowed valence of the atom with its
+    charge (C 4; C+ and C- 3; O 2, O- 1, O+ 3; N+ 4 ...). Other elements: yes."""
+    z, q = atom.GetAtomicNum(), atom.GetFormalCharge()
+    if z not in _MAIN:
+        return True
+    v = (atom.GetNumExplicitHs() + atom.GetNumRadicalElectrons()
+         + sum(b.GetBondTypeAsDouble() for b in atom.GetBonds()))
+    ze = z - q  # the isoelectronic neutral element
+    if not 1 < ze < 87:
+        return False
+    allowed = list(Chem.GetPeriodicTable().GetValenceList(ze))
+    return -1 in allowed or int(round(v)) in allowed
+
+
+def bad_atoms(mol):
+    return [a.GetIdx() for a in mol.GetAtoms() if not valence_ok(a)]
+
+
+def _shift(m, opt, sign=1):
+    for i, dq, dh in opt:
+        a = m.GetAtomWithIdx(i)
+        a.SetFormalCharge(a.GetFormalCharge() + sign * dq)
+        a.SetNumExplicitHs(a.GetNumExplicitHs() + sign * dh)
+
+
+def _choose(m, atoms, options):
+    """Apply the first of the options [(atom, charge change, H change)] that
+    leaves most of the given atoms with a right valence."""
+    best = None
+    for opt in options:
+        if any(m.GetAtomWithIdx(i).GetNumExplicitHs() + dh < 0 for i, _, dh in opt):
+            continue
+        _shift(m, opt)
+        score = sum(valence_ok(m.GetAtomWithIdx(i)) for i in atoms)
+        _shift(m, opt, -1)
+        if best is None or score > best[0]:
+            best = (score, opt)
+    if best is not None:
+        _shift(m, best[1])
+    m.UpdatePropertyCache(strict=False)
+
+
+def _en(a):
+    return _EN.get(a.GetAtomicNum(), 2.0)
+
+
+def form_bond(m, i, j):
+    """Add a bond i-j, or raise its order (to at most triple). The electron
+    pair comes from an anion or a lone pair (donor +1, acceptor -1:
+    HO- + C=O, ROH + H+ ...); if no atom can give one (a ring closure, C-C to
+    C=C), each atom drops an H instead. False if it is already triple."""
+    b = m.GetBondBetweenAtoms(i, j)
+    if b is None:
+        m.AddBond(i, j, Chem.BondType.SINGLE)
+    elif b.GetBondTypeAsDouble() >= 3:
+        return False
+    else:
+        b.SetBondType(_BONDS[int(b.GetBondTypeAsDouble()) + 1])
+    m.UpdatePropertyCache(strict=False)
+    ai, aj = m.GetAtomWithIdx(i), m.GetAtomWithIdx(j)
+
+    def rank(a):  # better donors first
+        return (a.GetFormalCharge() >= 0, a.GetAtomicNum() == 6 or not lone_pair_count(a), _en(a))
+    donors = sorted((ai, aj), key=rank)
+    opts = [[(d.GetIdx(), 1, 0), ((aj if d is ai else ai).GetIdx(), -1, 0)] for d in donors]
+    opts.append([(a.GetIdx(), 0, -1) for a in (ai, aj) if a.GetNumExplicitHs()])
+    _choose(m, (i, j), opts)
+    return True
+
+
+def break_bond(m, i, j):
+    """Lower the order of bond i-j by one (a single bond goes). The pair stays
+    on one atom (it -1, the other +1), the more electronegative one if that
+    gives right valences (C=O -> C+ O-, C-Br -> C+ Br-); between two atoms of
+    the same element each takes an H back (C=C -> CH-CH) when that fits."""
+    b = m.GetBondBetweenAtoms(i, j)
+    if b is None:
+        return False
+    if b.GetBondTypeAsDouble() <= 1.5:
+        m.RemoveBond(i, j)
+    else:
+        b.SetBondType(_BONDS[int(b.GetBondTypeAsDouble()) - 1])
+    m.UpdatePropertyCache(strict=False)
+    ai, aj = m.GetAtomWithIdx(i), m.GetAtomWithIdx(j)
+    keep = sorted((ai, aj), key=lambda a: -_en(a))
+    opts = [[(r.GetIdx(), -1, 0), ((aj if r is ai else ai).GetIdx(), 1, 0)] for r in keep]
+    neutral = [[(i, 0, 1), (j, 0, 1)]]
+    same = ai.GetAtomicNum() == aj.GetAtomicNum()
+    _choose(m, (i, j), neutral + opts if same else opts + neutral)
+    return True
+
+
+def lose_neighbour(m, i, partner, order=1):
+    """Atom i loses its bond(s) to a deleted atom of element `partner`: the
+    pairs go to the more electronegative side (deleting Br from C-Br leaves
+    C+); between equal elements the atom takes H instead (deleting a CH3
+    leaves a C-H). Call after the atom is removed."""
+    a = m.GetAtomWithIdx(i)
+    m.UpdatePropertyCache(strict=False)
+    for _ in range(int(order)):
+        en, pen = _en(a), _EN.get(partner, 2.0)
+        opts = [[(i, -1, 0)], [(i, 1, 0)]] if en > pen else [[(i, 1, 0)], [(i, -1, 0)]]
+        neutral = [[(i, 0, 1)]]
+        _choose(m, (i,), neutral + opts if (a.GetAtomicNum() == partner or en == pen) else opts + neutral)
 
 
 def combine_svgs(svgs, gap=30.0):
@@ -1657,14 +1861,126 @@ def rich_segments(text):
     return segs
 
 
+# l"..." in any text is LaTeX math, typeset with matplotlib's mathtext (no TeX
+# installation needed) and drawn as outlines: l"\Delta H^\circ_{298}".
+_LATEX = re.compile(r'(?<![A-Za-z\\])l"((?:[^"\\]|\\.)*)"')
+_TEX = {}
+
+
+def latex_pieces(text):
+    """[(False, markup) | (True, latex)] for one line of text."""
+    out, pos = [], 0
+    for m in _LATEX.finditer(text):
+        if m.start() > pos:
+            out.append((False, text[pos:m.start()]))
+        out.append((True, m.group(1).replace('\\"', '"')))
+        pos = m.end()
+    if pos < len(text):
+        out.append((False, text[pos:]))
+    return out
+
+
+def _tex_props():
+    """Math font: Arial (as the rest of the text) if matplotlib can find it."""
+    from matplotlib import font_manager as fm
+    try:
+        fm.findfont("Arial", fallback_to_default=False)
+    except ValueError:
+        import shutil
+        import subprocess
+        if shutil.which("fc-match"):
+            for pat in ("Arial", "Arial:italic", "Arial:bold"):
+                try:
+                    path = subprocess.run(["fc-match", "-f", "%{file}", pat], capture_output=True,
+                                          text=True, timeout=5).stdout.strip()
+                    if path and "arial" in os.path.basename(path).lower():
+                        fm.fontManager.addfont(path)
+                except (OSError, subprocess.SubprocessError, RuntimeError):
+                    pass
+    try:
+        fm.findfont("Arial", fallback_to_default=False)
+        return {"mathtext.fontset": "custom", "mathtext.rm": "Arial", "mathtext.sf": "Arial",
+                "mathtext.it": "Arial:italic", "mathtext.bf": "Arial:bold"}
+    except ValueError:
+        return {"mathtext.fontset": "dejavusans"}
+
+
+def latex_path(src, size):
+    """LaTeX math -> (svg path d with the baseline at y=0, width, ascent,
+    descent), or None if matplotlib is missing or the LaTeX is invalid."""
+    key = (src, round(size, 3))
+    if key in _TEX:
+        return _TEX[key]
+    res = None
+    try:
+        import logging
+        import matplotlib
+        from matplotlib.textpath import TextPath
+        from matplotlib.font_manager import FontProperties
+        logging.getLogger("matplotlib").setLevel(logging.ERROR)
+        if "rc" not in _TEX:
+            _TEX["rc"] = _tex_props()
+        body = src if "$" in src else "$%s$" % src
+        with matplotlib.rc_context(_TEX["rc"]):
+            tp = TextPath((0, 0), body, size=size, prop=FontProperties(family=["sans-serif"]))
+        d, i, v, codes = [], 0, tp.vertices, tp.codes
+        while i < len(v):
+            c = codes[i] if codes is not None else (1 if i == 0 else 2)
+            if c == 1:
+                d.append("M%.2f %.2f" % (v[i][0], -v[i][1])); i += 1
+            elif c == 2:
+                d.append("L%.2f %.2f" % (v[i][0], -v[i][1])); i += 1
+            elif c == 3:
+                d.append("Q%.2f %.2f %.2f %.2f" % (v[i][0], -v[i][1], v[i + 1][0], -v[i + 1][1])); i += 2
+            elif c == 4:
+                d.append("C%.2f %.2f %.2f %.2f %.2f %.2f" % (
+                    v[i][0], -v[i][1], v[i + 1][0], -v[i + 1][1], v[i + 2][0], -v[i + 2][1])); i += 3
+            elif c == 79:
+                d.append("Z"); i += 1
+            else:
+                i += 1
+        from matplotlib.textpath import text_to_path
+        with matplotlib.rc_context(_TEX["rc"]):
+            w, h, dsc = text_to_path.get_text_width_height_descent(
+                body, FontProperties(family=["sans-serif"], size=size), ismath=True)
+        ys = [-y for y in v[:, 1]] if len(v) else [0.0]
+        res = ("".join(d), float(w), float(max(-min(ys), h - dsc, 0.0)), float(max(max(ys), dsc, 0.0)))
+    except Exception:  # no matplotlib, or LaTeX mathtext cannot parse
+        res = None
+    _TEX[key] = res
+    return res
+
+
+def _pieces(text, size):
+    """[(is_latex, content, width)]; LaTeX that cannot be typeset stays text."""
+    out = []
+    for tex, t in latex_pieces(text):
+        lp = latex_path(t, size) if tex else None
+        if lp is None:
+            t = 'l"%s"' % t if tex else t
+            out.append((False, t, sum(_ARIAL.get(ch, 556) * size / 1000.0 * (1.0 if k == 0 else 0.7)
+                                      for seg, k in rich_segments(t) for ch in seg)))
+        else:
+            out.append((True, t, lp[1]))
+    return out
+
+
 def text_width(text, size):
-    """Approximate Arial width (no font engine needed)."""
-    return sum(_ARIAL.get(ch, 556) * size / 1000.0 * (1.0 if kind == 0 else 0.7)
-               for seg, kind in rich_segments(text) for ch in seg)
+    """Approximate Arial width (no font engine needed); LaTeX at its real width."""
+    return sum(w for _, _, w in _pieces(text, size))
 
 
-def text_svg(text, x, y, size=10.0):
-    """Centered <text> element with sub/superscripts as shifted tspans."""
+def text_vext(text, size):
+    """(ascent, descent) of one line, at least those of plain text."""
+    a, d = size * 0.75, size * 0.25
+    for tex, t, _ in _pieces(text, size):
+        if tex:
+            lp = latex_path(t, size)
+            a, d = max(a, lp[2]), max(d, lp[3])
+    return a, d
+
+
+def _rich_text(text, x, y, size, anchor):
     from xml.sax.saxutils import escape
     parts, cur = [], 0.0
     for seg, kind in rich_segments(text):
@@ -1676,9 +1992,76 @@ def text_svg(text, x, y, size=10.0):
             attrs += ' font-size="%.1f"' % (size * 0.7)
         cur = target
         parts.append("<tspan%s>%s</tspan>" % (attrs, escape(seg)))
-    return ('<text x="%.1f" y="%.1f" text-anchor="middle" xml:space="preserve" '
+    return ('<text x="%.1f" y="%.1f" text-anchor="%s" xml:space="preserve" '
             'font-family="Arial, Helvetica, sans-serif" font-size="%g" fill="#000000">%s</text>'
-            % (x, y, size, "".join(parts)))
+            % (x, y, anchor, size, "".join(parts)))
+
+
+def text_svg(text, x, y, size=10.0):
+    """Centered <text> element with sub/superscripts as shifted tspans;
+    l"..." LaTeX pieces become paths placed in line with the text."""
+    pieces = _pieces(text, size)
+    if not any(tex for tex, _, _ in pieces):
+        return _rich_text(text, x, y, size, "middle")
+    cx, out = x - sum(w for _, _, w in pieces) / 2.0, []
+    for tex, t, w in pieces:
+        if tex:
+            out.append('<path transform="translate(%.2f,%.2f)" d="%s" fill="#000000"/>'
+                       % (cx, y, latex_path(t, size)[0]))
+        elif t:
+            out.append(_rich_text(t, cx, y, size, "start"))
+        cx += w
+    return '<g class="latex-line">%s</g>' % "".join(out)
+
+
+# Qt's SVG renderer (SVG Tiny) ignores dy on <tspan>, so sub- and superscripts
+# would sit on the baseline on screen. For the screen only, each run becomes
+# its own <text> at an explicit position; exported SVG keeps the tspans.
+_TEXT_EL = re.compile(r"<text ([^>]*)>((?:<tspan[^>]*>.*?</tspan>)+)</text>", re.S)
+_TSPAN = re.compile(r"<tspan([^>]*)>(.*?)</tspan>", re.S)
+_FM = []
+
+
+def _qt_width(text, size):
+    if not _FM:
+        f = QFont("Arial")
+        f.setPixelSize(100)
+        _FM.append(QFontMetricsF(f))
+    return _FM[0].horizontalAdvance(text) * size / 100.0
+
+
+def _qt_text(m):
+    from xml.sax.saxutils import unescape
+    attrs = m.group(1)
+
+    def num(name, a, default):
+        v = re.search(r'\b%s="([-0-9.]+)"' % name, a)
+        return float(v.group(1)) if v else default
+    x, y, size = num("x", attrs, 0.0), num("y", attrs, 0.0), num("font-size", attrs, 10.0)
+    anchor = re.search(r'text-anchor="(\w+)"', attrs)
+    anchor = anchor.group(1) if anchor else "start"
+    rest = re.sub(r'\s*\b(x|y|text-anchor|font-size|xml:space)="[^"]*"', "", attrs).strip()
+    runs, dy = [], 0.0
+    for t in _TSPAN.finditer(m.group(2)):
+        dy += num("dy", t.group(1), 0.0)
+        fs = num("font-size", t.group(1), size)
+        runs.append((t.group(2), dy, fs, _qt_width(unescape(t.group(2)), fs)))
+    total = sum(r[3] for r in runs)
+    cx = x - {"middle": total / 2.0, "end": total}.get(anchor, 0.0)
+    out = []
+    for seg, d, fs, w in runs:
+        if seg.strip():
+            out.append('<text x="%.2f" y="%.2f" font-size="%.2f" xml:space="preserve" %s>%s</text>'
+                       % (cx, y + d, fs, rest, seg))
+        cx += w
+    return "".join(out)
+
+
+def qt_svg(svg):
+    """SVG text -> QByteArray for QSvgRenderer/QSvgWidget, with tspans laid out.
+    Qt reads a font-family list as one name, so the screen gets plain Arial."""
+    svg = svg.replace('font-family="Arial, Helvetica, sans-serif"', 'font-family="Arial"')
+    return QByteArray(_TEXT_EL.sub(_qt_text, svg).encode())
 
 
 def _svg_size_body(svg):
@@ -2123,7 +2506,7 @@ class Tile(QFrame):
 
         if svg is not None:
             w = QSvgWidget()
-            w.load(QByteArray(svg.encode()))
+            w.load(qt_svg(svg))
             size = w.renderer().defaultSize()
             w.setFixedSize(QSize(int(size.width() * zoom), int(size.height() * zoom)))
             lay.addWidget(w, alignment=Qt.AlignCenter)
@@ -2172,7 +2555,7 @@ def svg_crop(svg, scale=3):
     if svg in _CROP:
         return _CROP[svg]
     import numpy as np
-    r = QSvgRenderer(QByteArray(svg.encode()))
+    r = QSvgRenderer(qt_svg(svg))
     vb = r.viewBoxF()
     w, h = max(1, math.ceil(vb.width() * scale)), max(1, math.ceil(vb.height() * scale))
     img = QImage(w, h, QImage.Format_ARGB32)
@@ -2203,8 +2586,10 @@ class MolItem(QGraphicsItem):
 
     def __init__(self, canvas, key, svg, mol=None):
         super().__init__()
-        self.canvas, self.key, self.base_svg, self.mol = canvas, key, svg, mol
+        self.canvas, self.key, self.base_svg = canvas, key, svg
+        self.base = self.mol = self.clean = mol  # editor molecule; as drawn; sanitized
         self.can = Chem.MolToSmiles(mol) if mol is not None else None
+        self.hpos, self.bad = [], []
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
                       | QGraphicsItem.ItemSendsGeometryChanges)
         self.setToolTip(key)
@@ -2215,12 +2600,23 @@ class MolItem(QGraphicsItem):
         """Draw again (after an edit). The item keeps its position; see
         CanvasView.redraw_anchored to keep a point of the molecule in place."""
         pts, xy = [], []
-        if self.mol is not None:
+        self.hpos, self.bad = [], []
+        if self.base is not None:
             edit = self.canvas.edit_for(self)
+            self.mol = self.clean = self.base
+            if edit and edit.get("struct"):  # its structure was edited on the canvas
+                try:
+                    self.mol = struct_mol(edit["struct"], edit.get("coords"))
+                    self.bad = bad_atoms(self.mol)
+                    self.clean = None if self.bad else self.mol
+                except Exception as e:  # noqa: BLE001
+                    self.canvas.message("Could not rebuild the edited %s: %s" % (self.key, e))
+                    self.mol, edit = self.base, None
             try:
-                svg, pts = render_mol(self.mol, edit, self.canvas.cip)
+                svg, pts = render_mol(self.mol, edit, self.canvas.cip, self.hpos)
             except Exception as e:  # noqa: BLE001  a bad edit must not lose the molecule
                 self.canvas.message("Could not apply the edits of %s: %s" % (self.key, e))
+                self.mol, self.clean, self.bad, self.hpos = self.base, self.base, [], []
                 svg, pts = render_mol(self.mol, None, self.canvas.cip)
             xy = self.canvas.coords(self)
         else:
@@ -2228,10 +2624,11 @@ class MolItem(QGraphicsItem):
         crop = svg_crop(svg)
         self.prepareGeometryChange()
         self.svg, self.crop = svg, crop
-        self.renderer = QSvgRenderer(QByteArray(svg.encode()))
+        self.renderer = QSvgRenderer(qt_svg(svg))
         vb = self.renderer.viewBoxF()
         self.full = QRectF(-crop[0], -crop[1], vb.width(), vb.height())
         self.atoms = [(x - crop[0], y - crop[1]) for x, y in pts]
+        self.hpos = [(x - crop[0], y - crop[1], i) for x, y, i in self.hpos]
         # drawing = a + s * x, b - s * y: from any bond (ACS: fixed scale)
         self.map = None
         if self.atoms:
@@ -2270,6 +2667,12 @@ class MolItem(QGraphicsItem):
             for i in sel:
                 if i < len(self.atoms):
                     painter.drawEllipse(QPointF(*self.atoms[i]), 5.0, 5.0)
+        if self.bad:  # a step half done: wrong valence (screen only, never exported)
+            painter.setPen(QPen(QColor("#d32f2f"), 0))
+            painter.setBrush(Qt.NoBrush)
+            for i in self.bad:
+                if i < len(self.atoms):
+                    painter.drawEllipse(QPointF(*self.atoms[i]), 6.0, 6.0)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange:
@@ -2303,20 +2706,30 @@ class TextItem(QGraphicsItem):
         self.setPos(*model["pos"])
         self.refresh()
 
+    def baselines(self):
+        """[(line, baseline y)]: 1.25 x size apart, more around tall LaTeX."""
+        s, out, y, prev = self.SIZE, [], 0.0, None
+        for t in self.m["text"].split("\n"):
+            a, d = text_vext(t, s)
+            if prev is not None:
+                y += max(s * 1.25, prev + a + s * 0.2)
+            out.append((t, y, a, d))
+            prev = d
+        return out
+
     def lines(self, x=0.0, y=0.0):
-        lh = self.SIZE * 1.25
-        return [text_svg(t, x, y + k * lh, self.SIZE)
-                for k, t in enumerate(self.m["text"].split("\n"))]
+        return [text_svg(t, x, y + b, self.SIZE) for t, b, _, _ in self.baselines()]
 
     def refresh(self):
-        rows = self.m["text"].split("\n")
-        w = max(text_width(t, self.SIZE) for t in rows)
+        rows = self.baselines()
+        w = max(text_width(t, self.SIZE) for t, _, _, _ in rows)
+        top = -max(self.SIZE * 1.05, rows[0][2] + 2.0)
+        bottom = rows[-1][1] + max(self.SIZE * 0.5, rows[-1][3] + 2.0)
         self.prepareGeometryChange()
-        self.box = QRectF(-w / 2.0 - 2.0, -self.SIZE * 1.05, w + 4.0,
-                          self.SIZE * 1.55 + (len(rows) - 1) * self.SIZE * 1.25)
+        self.box = QRectF(-w / 2.0 - 2.0, top, w + 4.0, bottom - top)
         b = self.box
-        self.renderer = QSvgRenderer(QByteArray(wrap_svg(
-            self.lines(), (b.x(), b.y(), b.width(), b.height())).encode()))
+        self.renderer = QSvgRenderer(qt_svg(wrap_svg(
+            self.lines(), (b.x(), b.y(), b.width(), b.height()))))
         self.update()
 
     def boundingRect(self):
@@ -2389,8 +2802,8 @@ class ArrowItem(QGraphicsItem):
             box = box.united(r)
         self.prepareGeometryChange()
         self._shape, self.box = shape, box
-        self.renderer = QSvgRenderer(QByteArray(wrap_svg(
-            self.els, (box.x(), box.y(), box.width(), box.height())).encode()))
+        self.renderer = QSvgRenderer(qt_svg(wrap_svg(
+            self.els, (box.x(), box.y(), box.width(), box.height()))))
         self.update()
 
     def handles(self):
@@ -2485,12 +2898,14 @@ class CanvasView(QGraphicsView):
         self.on_tool = None  # callback when the tool changes from here (Esc)
         self.on_edit = None  # callback: put the cursor in the property bar ("arrow", ...)
         self.on_atoms = None  # callback: the atom selection changed
+        self.on_struct = None  # callback(item): a molecule's structure was edited
+        self.on_duplicate = None  # callback: duplicate the selection (needs the editor)
         self.pending_before = None  # undo state from before a text was added
         self.state = {"pos": {}, "arrows": [], "texts": [], "edits": {}}
         self.svgs, self.mols, self.arrows, self.texts = {}, {}, [], []
         self.molobjs, self.cip = {}, False
         self.atom_sel = (None, set())  # (molecule key, atom indices) of the atom tool
-        self._rot = self._band = None
+        self._rot = self._band = self._bondline = None
         self._origins, self._mods = {}, Qt.NoModifier
         self.tool, self.undo_stack, self.redo_stack = "select", [], []
         self._entries, self._new, self._before, self._building = {}, None, None, False
@@ -2557,6 +2972,8 @@ class CanvasView(QGraphicsView):
         if self.atom_sel[0] not in self.svgs:
             self.atom_sel = (None, set())
         for key, svg in self.svgs.items():
+            if self.hidden(key):  # joined into another molecule on the canvas
+                continue
             it = MolItem(self, key, svg, self.molobjs.get(key))
             self.scene().addItem(it)
             self.mols[key] = it
@@ -2761,6 +3178,7 @@ class CanvasView(QGraphicsView):
         e = self.state["edits"].get(item.key)
         if e is not None and e.get("smi") != item.can:
             del self.state["edits"][item.key]
+            self._unmerge(item.key)
             return None
         return e
 
@@ -2976,12 +3394,249 @@ class CanvasView(QGraphicsView):
         self.push_undo(before)
 
     def reset_structure(self):
-        before = self.snapshot()
+        before, merged = self.snapshot(), False
         for item, _, _ in self._targets():
             if item.key in self.state["edits"]:
                 del self.state["edits"][item.key]
+                merged = self._unmerge(item.key) or merged
                 self.redraw_anchored(item)
+                if self.on_struct:
+                    self.on_struct(item)
+        if merged:
+            self.rebuild()
         self.push_undo(before)
+
+    # ---- editing the structure itself (bonds, atoms, H, charges)
+    def _unmerge(self, host):
+        """Molecules joined into `host` come back as themselves."""
+        gone = [k for k, e in self.state["edits"].items() if e.get("merged") == host]
+        for k in gone:
+            del self.state["edits"][k]
+        return bool(gone)
+
+    def hidden(self, key):
+        """A molecule joined into another one (its own item is not drawn)."""
+        e = self.state["edits"].get(key)
+        if not e or "merged" not in e or key not in self.molobjs:
+            return False
+        host = self.state["edits"].get(e["merged"])
+        hm = self.molobjs.get(e["merged"])
+        return (host is not None and "struct" in host and hm is not None
+                and host.get("smi") == Chem.MolToSmiles(hm)
+                and e.get("smi") == Chem.MolToSmiles(self.molobjs[key]))
+
+    def _begin(self, item):
+        """(editable molecule, coordinates, edit) of a molecule as drawn now."""
+        rw = Chem.RWMol(struct_mol(struct_of(item.mol)))
+        try:
+            Chem.Kekulize(rw, clearAromaticFlags=True)
+        except Exception:  # noqa: BLE001
+            pass
+        for a in rw.GetAtoms():
+            a.SetNoImplicit(True)
+        rw.UpdatePropertyCache(strict=False)
+        return rw, [list(p) for p in self.coords(item)], self.edit(item)
+
+    def mol_for(self, key):
+        """The molecule as drawn on the canvas (edited structure included,
+        None while it has a valence error), else as in the editor."""
+        it = self.mols.get(key)
+        return it.clean if it is not None and it.base is not None else self.molobjs.get(key)
+
+    def _commit(self, item, rw, xy, e, what):
+        e["struct"] = struct_of(rw)
+        e["coords"] = [[round(x, 4), round(y, 4)] for x, y in xy]
+        self.set_atom_sel(None, set())
+        self.redraw_anchored(item)
+        if self.on_struct:
+            self.on_struct(item)
+        if item.bad:
+            self.message("%s. Not finished: the atom%s ringed in red (%s) %s the wrong number of "
+                         "bonds and H for %s charge - complete the step, e.g. change the next bond"
+                         % (what, "s" if len(item.bad) > 1 else "",
+                            ", ".join(item.mol.GetAtomWithIdx(i).GetSymbol() for i in item.bad),
+                            "have" if len(item.bad) > 1 else "has",
+                            "their" if len(item.bad) > 1 else "its"))
+        else:
+            self.message(what)
+
+    @staticmethod
+    def _drop_atom(rw, xy, e, i):
+        """Remove atom i, keeping coordinates and per-atom marks in step."""
+        rw.RemoveAtom(i)
+        xy.pop(i)
+        for k in ("hs", "lp", "cl"):
+            if k in e:
+                e[k] = [j - (j > i) for j in e[k] if j != i]
+
+    def cycle_bond(self, item, i, j, lower=False):
+        """Single -> double -> triple -> single; lower: one order less
+        (a single bond stays: use the Erase tool to break it)."""
+        before = self.snapshot()
+        rw, xy, e = self._begin(item)
+        b = rw.GetBondBetweenAtoms(i, j)
+        if b is None:
+            return
+        memo = e.setdefault("memo", {})  # bond -> [atoms before raising it, after]
+        pair = sorted((i, j))
+
+        def state():
+            return [[rw.GetAtomWithIdx(k).GetFormalCharge(), rw.GetAtomWithIdx(k).GetNumExplicitHs()]
+                    for k in pair]
+
+        def key():
+            return "%d-%d-%d" % (pair[0], pair[1], int(round(b.GetBondTypeAsDouble())))
+
+        def up():
+            start = state()
+            form_bond(rw, i, j)
+            memo[key()] = [start, state()]
+
+        def down():
+            old, now = memo.pop(key(), None), state()
+            break_bond(rw, i, j)
+            if old is not None and old[1] == now:  # untouched since it was raised: exactly back
+                for k, (q, h) in zip(pair, old[0]):
+                    rw.GetAtomWithIdx(k).SetFormalCharge(q)
+                    rw.GetAtomWithIdx(k).SetNumExplicitHs(h)
+                rw.UpdatePropertyCache(strict=False)
+
+        if lower:
+            if b.GetBondTypeAsDouble() <= 1.5:
+                self.message("Already a single bond: the Erase tool breaks it")
+                return
+            down()
+            what = "Bond made %s" % ("single" if b.GetBondTypeAsDouble() < 1.5 else "double")
+        elif b.GetBondTypeAsDouble() >= 3:
+            down()
+            down()
+            what = "Bond made single"
+        else:
+            up()
+            what = "Bond made %s" % ("double" if b.GetBondTypeAsDouble() < 2.5 else "triple")
+        self._commit(item, rw, xy, e, what)
+        self.push_undo(before)
+
+    def erase(self, hit):
+        """Delete what was clicked: a drawn H (it leaves as H+, its atom keeps
+        the pair: O-H -> O-), an atom with its bonds, or a bond."""
+        before = self.snapshot()
+        kind, item, x = hit
+        rw, xy, e = self._begin(item)
+        if kind == "h":
+            a = rw.GetAtomWithIdx(x)
+            if not a.GetNumExplicitHs():
+                return
+            a.SetNumExplicitHs(a.GetNumExplicitHs() - 1)
+            a.SetFormalCharge(a.GetFormalCharge() - 1)
+            what = "H+ removed from %s" % a.GetSymbol()
+        elif kind == "bond":
+            i, j = x
+            if rw.GetBondBetweenAtoms(i, j) is None:
+                return
+            while rw.GetBondBetweenAtoms(i, j) is not None:
+                break_bond(rw, i, j)
+            what = "Bond broken"
+        else:
+            if rw.GetNumAtoms() == 1:
+                self.message("Delete the line in the editor to remove the whole molecule")
+                return
+            a = rw.GetAtomWithIdx(x)
+            nbs = [(n.GetIdx(), rw.GetBondBetweenAtoms(x, n.GetIdx()).GetBondTypeAsDouble())
+                   for n in a.GetNeighbors()]
+            z, sym = a.GetAtomicNum(), a.GetSymbol()
+            e.pop("memo", None)
+            self._drop_atom(rw, xy, e, x)
+            for n, order in nbs:
+                lose_neighbour(rw, n - (n > x), z, order)
+            what = "%s deleted" % sym
+        self._commit(item, rw, xy, e, what)
+        self.push_undo(before)
+
+    def charge(self, item, i, dq, dh=0):
+        """Change an atom's charge (and H: dh 1 with dq 1 adds H+)."""
+        before = self.snapshot()
+        rw, xy, e = self._begin(item)
+        a = rw.GetAtomWithIdx(i)
+        if a.GetNumExplicitHs() + dh < 0:
+            return
+        a.SetFormalCharge(a.GetFormalCharge() + dq)
+        a.SetNumExplicitHs(a.GetNumExplicitHs() + dh)
+        what = ("H+ added to %s" if dh else "Charge of %s changed") % a.GetSymbol()
+        self._commit(item, rw, xy, e, what)
+        self.push_undo(before)
+
+    def join(self, a, i, b, j):
+        """A bond from atom i of molecule a to atom j of molecule b (the same
+        molecule, or another one, which then becomes part of a), or one order
+        more if they are bonded already."""
+        before = self.snapshot()
+        rw, xy, e = self._begin(a)
+        if b is not a:
+            if b.mol is None:
+                return
+            rb, xyb, eb = self._begin(b)
+            n = rw.GetNumAtoms()
+            rw = Chem.RWMol(Chem.CombineMols(rw, rb))
+            for k in range(n, rw.GetNumAtoms()):
+                rw.GetAtomWithIdx(k).SetNoImplicit(True)
+            ax, ay, sc = a.map
+            moved = []
+            for k in range(len(xyb)):  # where b's atoms are now, in a's coordinates
+                p = a.mapFromScene(b.mapToScene(QPointF(*b.atoms[k])))
+                moved.append([(p.x() - ax) / sc, (ay - p.y()) / sc])
+            # slide b so that the new bond has the usual length, pointing the way it was drawn
+            ls = sorted(math.dist(xy[bd.GetBeginAtomIdx()], xy[bd.GetEndAtomIdx()])
+                        for bd in a.mol.GetBonds()) or [1.5]
+            L = ls[len(ls) // 2]
+            dx, dy = moved[j][0] - xy[i][0], moved[j][1] - xy[i][1]
+            d = math.hypot(dx, dy) or 1.0
+            tx, ty = xy[i][0] + dx / d * L - moved[j][0], xy[i][1] + dy / d * L - moved[j][1]
+            xy.extend([x + tx, y + ty] for x, y in moved)
+            for k in ("hs", "lp", "cl"):
+                if eb.get(k):
+                    e[k] = sorted(set(e.get(k, [])) | {x + n for x in eb[k]})
+            self.state["edits"][b.key] = {"smi": b.can, "merged": a.key}
+            j += n
+        rw.UpdatePropertyCache(strict=False)
+        if not form_bond(rw, i, j):
+            self.message("Already a triple bond")
+            return
+        self._commit(a, rw, xy, e, "Bond made" if b is a else "%s joined to %s" % (b.key, a.key))
+        if b is not a:
+            self.rebuild()
+        self.push_undo(before)
+
+    def struct_hit(self, sp):
+        """What a structure tool clicked: ("h", item, atom it is on),
+        ("atom", item, index), ("bond", item, (i, j)) or None."""
+        best = None
+        area = QRectF(sp.x() - 8, sp.y() - 8, 16, 16)
+        for it in self.scene().items(area):
+            if not isinstance(it, MolItem) or it.mol is None:
+                continue
+            lp = it.mapFromScene(sp)
+            for x, y, i in it.hpos:
+                d = math.hypot(x - lp.x(), y - lp.y())
+                if d <= 5.0 and (best is None or d < best[0]):
+                    best = (d, "h", it, i)
+            for i, (x, y) in enumerate(it.atoms):
+                d = math.hypot(x - lp.x(), y - lp.y())
+                if d <= 6.0 and (best is None or d < best[0]):
+                    best = (d, "atom", it, i)
+            if best is not None:
+                continue
+            for bd in it.mol.GetBonds():
+                i, j = bd.GetBeginAtomIdx(), bd.GetEndAtomIdx()
+                if max(i, j) >= len(it.atoms):
+                    continue
+                (x1, y1), (x2, y2) = it.atoms[i], it.atoms[j]
+                L2 = (x2 - x1) ** 2 + (y2 - y1) ** 2 or 1e-9
+                t = max(0.0, min(1.0, ((lp.x() - x1) * (x2 - x1) + (lp.y() - y1) * (y2 - y1)) / L2))
+                d = math.hypot(x1 + t * (x2 - x1) - lp.x(), y1 + t * (y2 - y1) - lp.y())
+                if d <= 4.0 and (best is None or d + 6.0 < best[0]):
+                    best = (d + 6.0, "bond", it, (i, j))  # atoms and H win when close
+        return best[1:] if best else None
 
     def shift_arrow(self, m, dx, dy):
         for k in ("a", "b"):
@@ -3108,6 +3763,10 @@ class CanvasView(QGraphicsView):
         if ev.button() == Qt.LeftButton and self.tool == "atoms":
             self._atoms_press(ev, sp)
             return
+        if ev.button() in (Qt.LeftButton, Qt.RightButton) and self.tool in STRUCT_TOOLS:
+            self._struct_press(sp, ev.button() == Qt.RightButton
+                               or bool(ev.modifiers() & Qt.ShiftModifier))
+            return
         if ev.button() == Qt.LeftButton and self.tool not in ("select", "text"):
             self._before = self.snapshot()
             m = {"kind": self.tool, "a": self.attach(sp, None, self.tool),
@@ -3140,6 +3799,11 @@ class CanvasView(QGraphicsView):
         if self.tool == "atoms" and (self._rot is not None or self._band is not None):
             self._atoms_move(ev, self.mapToScene(ev.position().toPoint()))
             return
+        if self._bondline is not None:
+            sp = self.mapToScene(ev.position().toPoint())
+            ln = self._bondline["line"]
+            ln.setLine(ln.line().x1(), ln.line().y1(), sp.x(), sp.y())
+            return
         if self._new is not None:
             sp = self.mapToScene(ev.position().toPoint())
             q = snap_mods(self._start, (sp.x(), sp.y()), ev.modifiers())
@@ -3151,6 +3815,9 @@ class CanvasView(QGraphicsView):
     def mouseReleaseEvent(self, ev):
         if self.tool == "atoms" and (self._rot is not None or self._band is not None):
             self._atoms_release(ev, self.mapToScene(ev.position().toPoint()))
+            return
+        if self._bondline is not None:
+            self._struct_release(self.mapToScene(ev.position().toPoint()))
             return
         if self._new is not None:
             a, self._new = self._new, None
@@ -3170,6 +3837,44 @@ class CanvasView(QGraphicsView):
         self._origins = {}
         self.push_undo(self._before)
         self._before = None
+
+    def _struct_press(self, sp, lower=False):
+        hit = self.struct_hit(sp)
+        if hit is None:
+            self.message({"bond": "Bond tool: click a bond to change its order, or drag from "
+                                  "an atom to another atom (also of another molecule) to join them",
+                          "erase": "Erase tool: click an atom, a bond, or a drawn H "
+                                   "(show the H first with the Hydrogens button)"}.get(
+                                       self.tool, "Click an atom"))
+            return
+        kind, item, x = hit
+        if self.tool == "bond":
+            if kind == "bond":
+                self.cycle_bond(item, *x, lower=lower)
+            elif kind == "atom":
+                p = item.mapToScene(QPointF(*item.atoms[x]))
+                line = QGraphicsLineItem(p.x(), p.y(), p.x(), p.y())
+                line.setPen(QPen(_BLUE, 0, Qt.DashLine))
+                line.setZValue(10)
+                self.scene().addItem(line)
+                self._bondline = {"item": item, "i": x, "line": line}
+        elif self.tool == "erase":
+            self.erase(hit)
+        else:
+            if kind == "bond":
+                self.message("Click an atom")
+                return
+            dq, dh = {"plus": (1, 0), "minus": (-1, 0), "proton": (1, 1)}[self.tool]
+            self.charge(item, x, dq, dh)
+
+    def _struct_release(self, sp):
+        b, self._bondline = self._bondline, None
+        self.scene().removeItem(b["line"])
+        hit = self.struct_hit(sp)
+        if hit is None or hit[0] == "bond" or (hit[1] is b["item"] and hit[2] == b["i"]):
+            self.message("Drag from one atom to another to join them with a bond")
+            return
+        self.join(b["item"], b["i"], hit[1], hit[2])
 
     def mouseDoubleClickEvent(self, ev):
         sp = self.mapToScene(ev.position().toPoint())
@@ -3214,6 +3919,40 @@ class CanvasView(QGraphicsView):
             super().keyPressEvent(ev)
 
     # ---- editing
+    def duplicate(self, names, dx, dy):
+        """Copy the canvas part of a duplication: names {old key: new key} of
+        the molecules copied (their new editor lines are added by the caller).
+        Their edits, position and attached texts are copied; selected arrows
+        and texts too, re-attached to the copies where both were copied."""
+        for old, new in names.items():
+            e = self.state["edits"].get(old)
+            if e is not None and "merged" not in e:
+                self.state["edits"][new] = json.loads(json.dumps(e))
+            it = self.mols[old]
+            self.state["pos"][new] = [_r1(it.x() + dx), _r1(it.y() + dy)]
+        sel = self.scene().selectedItems()
+        texts = [t for t in self.texts if t.isSelected() or t.m.get("mol") in names]
+        for t in texts:
+            m = json.loads(json.dumps(t.m))
+            m["pos"] = [_r1(m["pos"][0] + dx), _r1(m["pos"][1] + dy)]
+            if m.get("mol") in names:
+                m["mol"] = names[m["mol"]]
+            else:
+                for k in ("mol", "off", "tag"):
+                    m.pop(k, None)
+            self.state["texts"].append(m)
+        for a in [x for x in sel if isinstance(x, ArrowItem)]:
+            m = json.loads(json.dumps(a.m))
+            for k in ("a", "b"):
+                if m[k].get("key") in names:
+                    m[k]["key"] = names[m[k]["key"]]
+                    m[k].pop("last", None)
+                else:
+                    p = self.endpoint(a.m[k])[0]
+                    m[k] = {"pos": [_r1(p[0] + dx), _r1(p[1] + dy)]}
+            self.state["arrows"].append(m)
+        return len(texts) + sum(isinstance(x, ArrowItem) for x in sel)
+
     def nudge(self, dx, dy):
         before = self.snapshot()
         for it in self.scene().selectedItems():
@@ -3225,6 +3964,15 @@ class CanvasView(QGraphicsView):
         self.push_undo(before)
 
     def delete_selected(self):
+        key, sel = self.atom_sel
+        if key in self.mols and sel:  # atoms selected with the atom tool: delete them
+            before, n0, item = self.snapshot(), len(self.undo_stack), self.mols[key]
+            for i in sorted(sel, reverse=True):
+                if self.mols.get(key) is item and item.mol.GetNumAtoms() > 1:
+                    self.erase(("atom", item, i))
+            self.undo_stack = self.undo_stack[:n0]
+            self.push_undo(before)
+            return
         before, mols = self.snapshot(), 0
         for it in self.scene().selectedItems():
             if isinstance(it, ArrowItem):
@@ -3331,7 +4079,7 @@ def _icon(elements, text=None, size=20):
     pm = QPixmap(64, 64)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
-    QSvgRenderer(QByteArray(svg.encode())).render(p, QRectF(0, 0, 64, 64))
+    QSvgRenderer(qt_svg(svg)).render(p, QRectF(0, 0, 64, 64))
     p.end()
     return QIcon(pm)
 
@@ -3542,8 +4290,8 @@ class PropertyBar(QWidget):
     def _text(self, t):
         if self._loading or self.titem is None:
             return
-        if "|" in t:  # | starts a new line (\| is a |)
-            t = "\n".join(p.strip() for p in re.split(r"(?<!\\)\|", t))
+        if "|" in t:  # | starts a new line (\| is a |; not inside l"...")
+            t = "\n".join(p.strip() for p in split_bar(t))
         self.titem.m["text"] = t
         self.titem.refresh()
 
@@ -3560,6 +4308,25 @@ class PropertyBar(QWidget):
             it.refresh()
         self._commit()
         self._busy = False
+
+
+def split_bar(t):
+    """Split property-bar text at | (not \\| and not inside l"...")."""
+    parts, cur, pos = [], "", 0
+    for m in _LATEX.finditer(t):
+        chunk = re.split(r"(?<!\\)\|", t[pos:m.start()])
+        cur += chunk[0]
+        for c in chunk[1:]:
+            parts.append(cur)
+            cur = c
+        cur += m.group(0)
+        pos = m.end()
+    chunk = re.split(r"(?<!\\)\|", t[pos:])
+    cur += chunk[0]
+    for c in chunk[1:]:
+        parts.append(cur)
+        cur = c
+    return parts + [cur]
 
 
 class CanvasPanel(QWidget):
@@ -3610,6 +4377,39 @@ class CanvasPanel(QWidget):
             self.actions[key] = act
             buttons.append(act)
         self.actions["select"].setChecked(True)
+        ring = '<circle cx="16" cy="16" r="10" fill="none" stroke="#000000" stroke-width="1.6"/>'
+        bar = '<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#000000" stroke-width="2"/>'
+        struct_tools = [
+            ("bond", "Bond: click a bond to make it double, triple, then single again;\n"
+                     "Shift+click (or right-click) makes it one order lower (C=O to C-O);\n"
+                     "drag from an atom to another atom to join them with a bond (an atom\n"
+                     "of another molecule joins that molecule to this one). Charges follow\n"
+                     "the electrons: HO- + C=O gives HO-C-O- once the C=O is made single",
+             _icon(['<line x1="4" y1="21" x2="26" y2="9" %s/>' % _STROKE,
+                    '<line x1="7" y1="26" x2="29" y2="14" %s/>' % _STROKE])),
+            ("erase", "Erase: click an atom or a bond to delete it, or a drawn H to take it\n"
+                      "off as H+ (O-H gives O-; show H with the Hydrogens button first).\n"
+                      "Del deletes the atoms selected with the Atom select tool",
+             _icon(['<polygon points="4,20 15,8 28,19 18,29 11,29" fill="#f3b3c0" '
+                    'stroke="#000000" stroke-width="1.4"/>',
+                    '<line x1="9" y1="14" x2="22" y2="25" stroke="#000000" stroke-width="1.4"/>'])),
+            ("plus", "Positive charge: click an atom to add +1 to its charge",
+             _icon([ring, bar % (10, 16, 22, 16), bar % (16, 10, 16, 22)])),
+            ("minus", "Negative charge: click an atom to add -1 to its charge",
+             _icon([ring, bar % (10, 16, 22, 16)])),
+            ("proton", "Add H+: click an atom to protonate it (one more H, charge +1);\n"
+                       "the Erase tool on that H takes it off again",
+             _icon([], "H^+", 15)),
+        ]
+        stools = []
+        for key, tip, icon in struct_tools:
+            a = QAction(icon, tip.split(":")[0], self)
+            a.setToolTip(tip)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _=False, k=key: self.view.set_tool(k))
+            self.group.addAction(a)
+            self.actions[key] = a
+            stools.append(a)
 
         def act(tip, icon, fn):
             a = QAction(icon, tip, self)
@@ -3618,7 +4418,7 @@ class CanvasPanel(QWidget):
             return a
 
         v, st = self.view, self.style()
-        structure = [
+        structure = stools + [
             act("Rotate 15 degrees counterclockwise (the selected atoms or molecules)",
                 _arc_icon(True), lambda: v.rotate_by(15.0)),
             act("Rotate 15 degrees clockwise", _arc_icon(False), lambda: v.rotate_by(-15.0)),
@@ -3629,7 +4429,8 @@ class CanvasPanel(QWidget):
                 _icon(['<polygon points="16,4 26,10 26,22 16,28 6,22 6,10" %s/>' % _STROKE,
                        '<path d="M 20,2 L 30,12 M 24,2 L 30,8" stroke="#2a7de1" stroke-width="2"/>']),
                 v.cleanup),
-            act("Reset structure: undo all rotations, flips, lone pairs, H and C labels",
+            act("Reset structure: undo all rotations, flips, lone pairs, H and C labels,\n"
+                "and all bond, atom and charge changes (joined molecules come apart)",
                 st.standardIcon(QStyle.SP_BrowserReload), v.reset_structure),
             act("Flip left-right (a substituent: mirror it across its bond)",
                 _icon([dash % (16, 2, 16, 30), '<polygon points="13,8 13,24 4,24" fill="#000000"/>',
@@ -3662,6 +4463,10 @@ class CanvasPanel(QWidget):
             act("Re-arrange all molecules (forget their positions)",
                 _icon([box % (4, 4, 10, 10), box % (18, 4, 10, 10), box % (4, 18, 10, 10),
                        box % (18, 18, 10, 10)]), v.rearrange),
+            act("Duplicate the selection (Ctrl+D): molecules get a new line in the\n"
+                "editor (name 2, name 3 ...) with their canvas edits; arrows and texts\n"
+                "are copied too", _icon([box % (4, 4, 16, 16), box % (12, 12, 16, 16)]),
+                lambda: v.on_duplicate and v.on_duplicate()),
             act("Delete selected arrows and texts (Del)",
                 st.standardIcon(QStyle.SP_TrashIcon), v.delete_selected),
             act("Undo (Ctrl+Z)", st.standardIcon(QStyle.SP_ArrowBack), v.undo),
@@ -3921,7 +4726,12 @@ class PropertiesPanel(QWidget):
 
     # ---- which molecule
     def set_mol(self, key, mol):
-        """Show a molecule (key = its canvas key), or nothing (mol None)."""
+        """Show a molecule (key = its canvas key), or nothing (mol None).
+        While the panel is hidden this only remembers it (see showEvent)."""
+        if self.isHidden():
+            self._pending = (key, mol)
+            return
+        self._pending = None
         smi = Chem.MolToSmiles(mol) if mol is not None else None
         if key == self.key and smi == self.smi:
             self.mol = mol  # same molecule, new object (after a render)
@@ -3935,7 +4745,10 @@ class PropertiesPanel(QWidget):
         self.spec_plot.set_peaks([])
         self.peak_tree.clear()
         if mol is None:
-            self.head.setText("Select a molecule on the canvas (or a tile)")
+            it = self.canvas.mols.get(key) if key else None
+            self.head.setText("%s: finish the step first (atoms ringed in red)" % key
+                              if it is not None and it.bad else
+                              "Select a molecule on the canvas (or a tile)")
             self.tree.clear()
             self.frag_tree.clear()
             self.ion.clear()
@@ -3960,12 +4773,28 @@ class PropertiesPanel(QWidget):
         except RuntimeError:  # closing down
             return
         if len(sel) == 1:
-            self.set_mol(sel[0].key, sel[0].mol)
+            self.set_mol(sel[0].key, sel[0].clean)
+
+    def struct_changed(self, item):
+        """A molecule's structure was edited on the canvas: show it as it is now."""
+        pend = getattr(self, "_pending", None)
+        if self.key == item.key or (pend is not None and pend[0] == item.key):
+            self.set_mol(item.key, item.clean)
+
+    def catch_up(self):
+        """Shown again: show the molecule selected while it was hidden."""
+        pend = getattr(self, "_pending", None)
+        if pend is not None:
+            self.set_mol(*pend)
+        self.from_canvas()
 
     def after_render(self):
         """The editor was drawn again: follow the molecule shown, if it is still there."""
-        if self.key is not None:
-            self.set_mol(self.key, self.canvas.molobjs.get(self.key))
+        pend = getattr(self, "_pending", None)
+        if pend is not None:
+            self._pending = (pend[0], self.canvas.mol_for(pend[0]))
+        elif self.key is not None:
+            self.set_mol(self.key, self.canvas.mol_for(self.key))
 
     # ---- properties
     def _fill_props(self):
@@ -4288,6 +5117,13 @@ class MainWindow(QMainWindow):
         self.cip = QCheckBox("Show CIP labels (R/S, E/Z)")
         self.scheme_names = QCheckBox("Names under structures in schemes")
         self.scheme_names.setChecked(True)
+        self.btn_example = QPushButton("Example")
+        self.btn_example.setCheckable(True)
+        self.btn_example.setToolTip("Show an example of molecules, schemes and branches with\n"
+                                    "the syntax explained; press again to go back to your own\n"
+                                    "text and canvas (changes made to the example are dropped)")
+        self.btn_example.toggled.connect(self.toggle_example)
+        self._stash = None
         self.lookup_edit = QLineEdit()
         self.lookup_edit.setPlaceholderText("PubChem name or CAS; separate several with ;")
         self.btn_lookup = QPushButton("Add from PubChem")
@@ -4360,7 +5196,11 @@ class MainWindow(QMainWindow):
 
         left = QWidget()
         lv = QVBoxLayout(left)
-        lv.addWidget(QLabel("Molecules"))
+        head = QHBoxLayout()
+        head.addWidget(QLabel("Molecules"))
+        head.addStretch(1)
+        head.addWidget(self.btn_example)
+        lv.addLayout(head)
         lv.addWidget(self.editor, 1)
         lv.addLayout(lrow)
         lv.addLayout(form)
@@ -4389,10 +5229,20 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.canvas_panel, "Canvas")
         self.tabs.addTab(scroll, "Tiles (errors, stereo badges)")
+        self.btn_props = QPushButton("Properties")
+        self.btn_props.setCheckable(True)
+        self.btn_props.setToolTip("Show or hide the properties and mass spectra panel\n"
+                                  "for the selected molecule")
+        self.tabs.setCornerWidget(self.btn_props, Qt.TopRightCorner)
 
         say = lambda t: self.statusBar().showMessage(t, 6000)
         self.props = PropertiesPanel(self.canvas, self.add_line, say)
         self.canvas.scene().selectionChanged.connect(self.props.from_canvas)
+        self.canvas.on_struct = self.props.struct_changed
+        self.canvas.on_duplicate = self.duplicate
+        sc = QShortcut(QKeySequence("Ctrl+D"), self.canvas_panel)
+        sc.setContext(Qt.WidgetWithChildrenShortcut)
+        sc.activated.connect(self.duplicate)
 
         split = QSplitter()
         split.addWidget(left)
@@ -4400,6 +5250,9 @@ class MainWindow(QMainWindow):
         split.addWidget(self.props)
         split.setStretchFactor(1, 1)
         split.setSizes([330, 760, 350])
+        self.split = split
+        self.props.hide()
+        self.btn_props.toggled.connect(self.toggle_props)
         central = QWidget()
         cv = QVBoxLayout(central)
         cv.setContentsMargins(0, 0, 0, 0)
@@ -4421,11 +5274,92 @@ class MainWindow(QMainWindow):
         for cb in (self.level, self.flip_v, self.flip_h, self.cip, self.scheme_names):
             cb.toggled.connect(self.timer.start)
 
+        self.editor.setPlaceholderText(
+            "One molecule per line:  SMILES  name\n\n"
+            "OCc1ccc(C=O)o1  HMF\n"
+            "OCc1ccc(C=O)o1 HMF -[H_2 | Pd/C]-> OCc1ccc(CO)o1 BHMF\n\n"
+            "then Run (Ctrl+Enter). Press Example for more.")
         if smi_path:
             self.load_file(smi_path)
-        else:
-            self.editor.setPlainText(EXAMPLE)
         self.render()
+
+    def toggle_example(self, on):
+        """Example on: keep the user's text and canvas aside and show EXAMPLE;
+        off: bring them back."""
+        if on:
+            self._stash = (self.editor.toPlainText(), json.loads(json.dumps(self.canvas.state)))
+            self.canvas.load_state({})
+            self.editor.setPlainText(EXAMPLE)
+        else:
+            text, state = self._stash or ("", {})
+            self._stash = None
+            self.canvas.load_state(state)
+            self.editor.setPlainText(text)
+        self.render()
+
+    def duplicate(self):
+        """Ctrl+D: copy the selected molecules (a new editor line each, named
+        "name 2", "name 3" ..., with all their canvas edits), arrows and texts,
+        placed to the right of the selection."""
+        cv = self.canvas
+        sel = cv.scene().selectedItems()
+        if not sel:
+            self.statusBar().showMessage("Select what to duplicate (molecules, arrows, texts)", 5000)
+            return
+        text = self.editor.toPlainText()
+        lines = line_keys(text)
+        mols = [it for it in sel if isinstance(it, MolItem) and it.key in lines]
+        skipped = sum(isinstance(it, MolItem) and it.key not in lines for it in sel)
+        taken = {v[1] for v in lines.values()} | set(cv.svgs)
+        names, new_lines = {}, []
+        for it in sorted(mols, key=lambda i: lines[i.key][0]):
+            _, name, smi, angle = lines[it.key]
+            m = re.match(r"^(.*\S)\s+(\d+)$", name)
+            base, k = (m.group(1), int(m.group(2)) + 1) if m else (name, 2)
+            while "%s %d" % (base, k) in taken:
+                k += 1
+            new = "%s %d" % (base, k)
+            taken.add(new)
+            names[it.key] = new
+            new_lines.append("%s  %s%s" % (smi, new, " (%g)" % angle if angle else ""))
+        r = QRectF()
+        for it in sel:
+            r = r.united(it.sceneBoundingRect())
+        before = cv.snapshot()
+        n_old = (len(cv.state["texts"]), len(cv.state["arrows"]))
+        extra = cv.duplicate(names, r.width() + 30.0, 0.0)
+        if new_lines:  # through the cursor, so the editor's own undo can take them back
+            cur = QTextCursor(self.editor.document())
+            cur.movePosition(QTextCursor.End)
+            cur.insertText(("" if not text or text.endswith("\n") else "\n")
+                           + "\n".join(new_lines) + "\n")
+            self.render()
+        elif extra:
+            cv.rebuild()
+        cv.push_undo(before)
+        cv.scene().clearSelection()
+        for new in names.values():
+            if new in cv.mols:
+                cv.mols[new].setSelected(True)
+        fresh = {id(m) for m in cv.state["texts"][n_old[0]:] + cv.state["arrows"][n_old[1]:]}
+        for it in cv.texts + cv.arrows:
+            if id(it.m) in fresh:
+                it.setSelected(True)
+        msg = "Duplicated %d molecule%s" % (len(names), "" if len(names) == 1 else "s")
+        if extra:
+            msg += " and %d arrow%s/text%s" % (extra, "" if extra == 1 else "s", "" if extra == 1 else "s")
+        if skipped:
+            msg += "; schemes cannot be duplicated: copy their line in the editor"
+        self.statusBar().showMessage(msg, 6000)
+
+    def toggle_props(self, on):
+        sizes = self.split.sizes()
+        self.props.setVisible(on)
+        if on:
+            self.props.catch_up()
+        if on and sizes[2] == 0:  # give it room again, taken from the canvas
+            w = 350
+            self.split.setSizes([sizes[0], max(200, sizes[1] - w), w])
 
     # ---- rendering
     def _draw(self, smi, template, hetero, angle):
@@ -4719,6 +5653,11 @@ class MainWindow(QMainWindow):
             self._to_clipboard(svg, "the canvas")
 
     def load_file(self, path):
+        if self.btn_example.isChecked():  # the file replaces the example
+            self._stash = None
+            self.btn_example.blockSignals(True)
+            self.btn_example.setChecked(False)
+            self.btn_example.blockSignals(False)
         with open(path, encoding="utf-8") as fh:
             text, style = split_style(fh.read())
         text, state = split_canvas_state(text)
@@ -4803,6 +5742,7 @@ def selftest():
     win.render()
     cv.scene().clearSelection()  # properties panel: a molecule's data, pasted below it
     cv.mols["acetic_acid"].setSelected(True)
+    win.btn_props.setChecked(True)
     p = win.props
     ok = ok and p.key == "acetic_acid" and p.tree.topLevelItemCount() >= 6
     cv.load_state({})
@@ -4813,13 +5753,44 @@ def selftest():
     if t is not None:
         y0 = t.y()
         cv.mols["acetic_acid"].moveBy(0, 30)
-        ok = ok and abs(t.y() - y0 - 30) < 0.01
+        ok = ok and abs(t.y() - y0 - 30) < 0.1  # positions are kept to 0.1
     m = Chem.MolFromSmiles("CC(=O)Oc1ccccc1C(=O)O")  # aspirin: [M+H]+ 181.0495, ketene loss
     ion = next(i for i in mol_ions(m) if i[0] == "[M + H]^+")
     ok = ok and abs(ion_mz(ion[1], ion[2]) - 181.0495) < 1e-4
     ok = ok and abs(isotope_pattern(ion[1], ion[2])[1][1] - 10.0) < 0.3
     fr = fragment_ions(m, mol_ions(m)[0])
     ok = ok and any(abs(f["mz"] - 138.0311) < 1e-3 for f in fr)
+    it = cv.mols.get("acetic_acid")  # structure edits: proton off, bond orders, join
+    if it is not None:
+        cv.erase(("h", it, 3))
+        it = cv.mols["acetic_acid"]
+        ok = ok and Chem.MolToSmiles(it.mol) == "CC(=O)[O-]" and not it.bad
+        cv.cycle_bond(it, 0, 1)
+        cv.cycle_bond(it, 0, 1, lower=True)
+        ok = ok and Chem.MolToSmiles(cv.mols["acetic_acid"].mol) == "CC(=O)[O-]"
+        cv.undo()
+        cv.undo()
+        cv.undo()
+        ok = ok and Chem.MolToSmiles(cv.mols["acetic_acid"].mol) == "CC(=O)O"
+    cv.scene().clearSelection()  # Ctrl+D: a new editor line, the edits copied
+    if "acetic_acid" in cv.mols:
+        cv.erase(("h", cv.mols["acetic_acid"], 3))
+        cv.mols["acetic_acid"].setSelected(True)
+        win.duplicate()
+        dup = cv.mols.get("acetic_acid 2")
+        ok = ok and dup is not None and Chem.MolToSmiles(dup.mol) == "CC(=O)[O-]"
+        ok = ok and "acetic_acid 2" in win.editor.toPlainText()
+    m = Chem.RWMol(struct_mol(struct_of(Chem.MolFromSmiles("CC(C)=O.[OH-]"))))
+    Chem.Kekulize(m, clearAromaticFlags=True)
+    form_bond(m, 4, 1)
+    break_bond(m, 1, 3)
+    ok = ok and Chem.MolToSmiles(struct_mol(struct_of(m))) == "CC(C)([O-])O"
+    try:  # LaTeX in text, if matplotlib is installed
+        import matplotlib  # noqa: F401
+        el = text_svg('a l"\\Delta G^\\circ_{298}" b', 0, 0, 10)
+        ok = ok and "<path" in el and text_width('l"\\frac{1}{2}"', 10) > 0
+    except ImportError:
+        pass
     print("selftest:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 

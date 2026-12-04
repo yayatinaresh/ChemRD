@@ -3,7 +3,8 @@
 [← User guide](README.md)
 
 ChemRD is one Python file. It needs Python 3 with two packages, `rdkit` and
-`PySide6`.
+`PySide6`. A third, `matplotlib`, is optional: it typesets
+[LaTeX in text](input.md#latex-in-text).
 
 - [Install with conda, mamba or micromamba](#install-with-conda-mamba-or-micromamba-recommended)
 - [Install with pip](#install-with-pip)
@@ -18,7 +19,7 @@ ChemRD is one Python file. It needs Python 3 with two packages, `rdkit` and
 ## Install with conda, mamba or micromamba (recommended)
 
 ```bash
-micromamba create -n chemrd -c conda-forge python=3.12 rdkit pyside6
+micromamba create -n chemrd -c conda-forge python=3.12 rdkit pyside6 matplotlib
 micromamba activate chemrd
 ```
 
@@ -30,7 +31,7 @@ most common problem, Qt DLL conflicts on Windows.
 ```bash
 python -m venv chemrd-env
 source chemrd-env/bin/activate        # Windows: chemrd-env\Scripts\activate
-pip install rdkit PySide6
+pip install rdkit PySide6 matplotlib
 ```
 
 ## Get ChemRD
@@ -49,7 +50,7 @@ missing.
 ## Run it
 
 ```bash
-python chemrd.py                  # starts with an example
+python chemrd.py                  # starts empty; press Example to see one
 python chemrd.py molecules.smi    # opens a file
 python chemrd.py --selftest       # checks the installation, prints "selftest: OK"
 ```

@@ -12,6 +12,8 @@ and copy the result as one SVG.
 - [Text](#text)
 - [The property bar](#the-property-bar)
 - [Editing structures](#editing-structures)
+- [Changing bonds, atoms and charges (mechanisms)](#changing-bonds-atoms-and-charges-mechanisms)
+- [Duplicating](#duplicating)
 - [Symbol bar](#symbol-bar)
 - [What is kept, and where](#what-is-kept-and-where)
 - [Keyboard and mouse](#keyboard-and-mouse)
@@ -50,10 +52,13 @@ The palette on the right of the canvas has three groups.
 | Curved arrow, fishhook | Electron-pair and single-electron arrows for mechanisms, with a bend you can drag. |
 | Text (T) | Click and type (see [Text](#text)). |
 
-**Structure** (act on the selected atoms or molecules):
-rotate 15° left/right, rotate by an angle, clean up, reset, flip left-right,
-flip up-down, lone pairs, hydrogens, carbon labels. See
-[Editing structures](#editing-structures).
+**Structure**: first five tools that change the structure itself, clicked on
+atoms and bonds: Bond, Erase, positive charge, negative charge and add H⁺ (see
+[Changing bonds, atoms and charges](#changing-bonds-atoms-and-charges-mechanisms)).
+Then buttons that act on the selected atoms or molecules: rotate 15°
+left/right, rotate by an angle, clean up, reset, flip left-right, flip
+up-down, lone pairs, hydrogens, carbon labels (see
+[Editing structures](#editing-structures)).
 
 **Layout:**
 
@@ -61,6 +66,7 @@ flip up-down, lone pairs, hydrogens, carbon labels. See
 |--------|-----|
 | Align in a row / column | Give the selected items the same centre height (row) or centre x (column). |
 | Re-arrange | Forget all molecule positions and lay everything out again. |
+| Duplicate | Copy the selection (`Ctrl+D`); see [Duplicating](#duplicating). |
 | Delete | Delete the selected arrows and texts (`Del`). |
 | Undo, Redo | `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y`. Up to 100 steps. |
 
@@ -97,7 +103,8 @@ jumps to the property bar and the text appears on the canvas as you type;
 - Edit a text later by clicking it with the Text tool, or by double-clicking
   it with the pointer.
 - Use the [text markup](input.md#subscripts-superscripts-and-new-lines-in-text):
-  `H_2O`, `Fe^{3+}`, and ` | ` for a new line.
+  `H_2O`, `Fe^{3+}`, and ` | ` for a new line, or
+  [LaTeX](input.md#latex-in-text) as `l"\Delta G^\circ"`.
 - Texts are drawn in the journal style's label size.
 - Texts pasted from the [properties panel](properties.md) are attached to
   their molecule and move with it.
@@ -138,7 +145,7 @@ if no atoms are selected, on the molecules selected with the pointer.
 | Lone pairs | Show or hide the lone pairs of these atoms. | All atoms except carbon. |
 | Hydrogens | Draw the H of these atoms as bonds (C–H, O–H). | All atoms with H. |
 | Carbon labels | Write C, CH, CH2, CH3 at these carbons. | All carbons. |
-| Reset structure | Remove all of the above for the molecule. | Same. |
+| Reset structure | Remove all of the above, and all bond, atom and charge changes, for the molecule. | Same. |
 
 **Free rotation.** With atoms selected, drag one of them: the selection turns
 as you drag. `Shift` gives 15° steps; `Ctrl` stops the dragged atom exactly
@@ -159,7 +166,8 @@ an alcohol O, three on a halogen or an O⁻, one on an amine N, none on an
 ammonium N. They are placed away from bonds, the H of the label and the
 charge. In crowded spots, move the dots in Inkscape.
 
-**What changes.** Only the 2D drawing, never the molecule. Wedges are
+**What changes.** These buttons change only the 2D drawing, never the
+molecule (the tools in the next section do change it). Wedges are
 recomputed from the chirality, and a change that would draw a double bond
 with the wrong E/Z geometry is refused with a message in the status bar.
 Labels stay upright at any angle.
@@ -173,6 +181,90 @@ alone; **Reset structure** hands it back to them.
 Schemes written as text are fixed pictures: they can be moved but not edited
 atom by atom. For full control, put the species on lines of their own and
 connect them with canvas arrows.
+
+## Changing bonds, atoms and charges (mechanisms)
+
+Five tools in the **Structure** group change the molecule itself, to draw the
+steps of a mechanism. Choose the tool, then click on the structure.
+
+| Tool | Click | Also |
+|------|-------|------|
+| Bond (=) | A bond: single → double → triple → single. | `Shift`+click or right-click: one order lower (C=O → C–O). Drag from an atom to another atom: a new bond (or one order more if they are bonded). |
+| Erase | An atom: delete it with its bonds. A bond: break it. A drawn H: take it off as H⁺. | `Del` deletes the atoms selected with Atom select. |
+| ⊕ / ⊖ | An atom: charge +1 / −1. | |
+| H⁺ | An atom: protonate it (one more H, charge +1). | The Erase tool on that H takes it off again. |
+
+**To delete an H, draw it first**: select the atom (or molecule) and press
+**Hydrogens**, then click the H with Erase.
+
+**Charges follow the electrons.** Each change moves an electron pair, and
+the charges are set the way a curved arrow would set them:
+
+| You do | You get | Why |
+|--------|---------|-----|
+| Erase the H of O–H | O⁻ | The H leaves as H⁺; the pair stays on O. |
+| Erase the H of a C–H | C⁻ (carbanion) | Same. |
+| Join HO⁻ to a carbonyl C | HO–C, the O neutral | The O⁻ lone pair forms the bond. |
+| C=O to C–O (`Shift`+click) | O⁻ | The π pair goes to the more electronegative atom. |
+| Erase the C–Br bond | C⁺ and Br⁻ (erasing the Br atom leaves the C⁺) | Same. |
+| Protonate one C of C=C, then C=C to C–C | C⁺ on the other carbon | The π pair forms the new C–H bond. |
+| C–C to C=C in ethane, or a new C–C bond closing a ring | each C loses an H | No atom has a lone pair to give, so it is an ordinary drawing change. |
+| Click the same bond back to its old order | what it was before | Undone exactly, if nothing else changed those atoms. |
+
+**A step half done** is allowed. In arrow pushing, one bond forms while
+another breaks. Make one change, then the next. In between, an atom with the
+wrong number of bonds for its charge is **ringed in red** on screen, never in
+the SVG. The status bar says which element it is. For example, the carbonyl
+carbon has five bonds after HO⁻ joins it, until the C=O becomes C–O.
+
+**Joining two molecules.** Drag from an atom of one molecule to an atom of
+another. The second molecule moves next to the first, so the new bond has
+the usual length, and becomes part of the first one. Its own canvas item disappears, and
+attached arrows and texts become free. Put both on one editor line instead
+(`CC(C)=O.[OH-]  acetone + HO-`) to keep them as one item from the start.
+**Reset structure** on the joined molecule brings the other one back.
+
+**Example: enolate of acetone.**
+
+1. `CC(C)=O  acetone` in the editor, Run.
+2. Atom select: click a CH3 carbon, press **Hydrogens**.
+3. Erase: click one of its H. It becomes CH2⁻.
+4. Bond: click the CH2–C bond. It becomes C=C, and the carbonyl C is ringed.
+5. Bond with `Shift`: click C=O. The result is the enolate, CH2=C(O⁻)CH3,
+   with nothing ringed.
+
+![Acetone and its enolate, made with the Erase and Bond tools](mechanism.png)
+
+For a whole mechanism, select the molecule and press `Ctrl+D` for each next
+step ([Duplicating](#duplicating)), edit each copy, and connect them with
+arrows. Curved arrows go on the earlier step.
+
+**What is kept.** The edited structure is saved with the canvas and survives
+**Run**, but, like the other edits, it is dropped when that line's SMILES
+changes. The properties panel shows the edited molecule, but only once no
+atom is ringed. Edited structures are drawn kekulized (alternating single and
+double bonds), and double-bond E/Z and stereocentres next to a change may be
+lost: check the wedges.
+
+## Duplicating
+
+`Ctrl+D` (or **Duplicate** in the palette) copies the selected molecules,
+arrows and texts, and places the copy to the right of the selection.
+
+- Each molecule gets a **new line at the end of the editor**, since
+  molecules come from the editor: `CC(C)=O  acetone` gives
+  `CC(C)=O  acetone 2`, then `acetone 3`. A rotation such as `(30)` is
+  kept.
+- The copy keeps **all canvas edits**: rotations, flips, lone pairs, H, C
+  labels, and bond, atom and charge changes. Duplicate a molecule, edit the
+  copy, and you have the next step of a mechanism.
+- Texts attached to a copied molecule are copied with it. A copied arrow
+  connects the copies when both of its molecules were copied, and has free
+  ends otherwise.
+- Schemes written as text are not duplicated: copy their line in the editor.
+- The new lines are ordinary editor lines: rename them there (the canvas
+  edits stay with the old name, so rename before editing). The editor's own
+  undo (`Ctrl+Z` in the editor) takes them out again.
 
 ## Symbol bar
 
@@ -192,7 +284,7 @@ symbols survive saving.
 | Molecule positions | yes, by name | yes |
 | Arrows, their conditions and attachments | yes | yes |
 | Texts (including pasted properties) | yes | yes |
-| Structure edits (rotations, flips, lone pairs, H, C labels) | yes, until the SMILES changes | yes |
+| Structure edits (rotations, flips, lone pairs, H, C labels, bonds, atoms, charges) | yes, until the SMILES changes | yes |
 | Journal style | yes | yes, unless it is ACS 1996 |
 
 If you rename or remove a molecule, the arrow ends attached to it stay where
@@ -205,10 +297,12 @@ they were as free ends, and attached texts stay where they were. See
 |---------------|--------|
 | `Ctrl+Enter` | Run (draw the editor again). |
 | `Esc` | Back to the Select tool; clear the selection. |
-| `Del` or `Backspace` | Delete the selected arrows and texts. |
+| `Del` or `Backspace` | Delete the selected arrows and texts, or the atoms selected with Atom select. |
+| `Shift`+click or right-click (Bond tool) | Lower a bond's order by one. |
 | Arrow keys | Move the selection by 1 pt (`Shift`: 10 pt). |
 | `Left` / `Right` with Atom select | Rotate the selected atoms by 15° (`Shift`: 1°). |
 | `Ctrl+A` | Select everything on the canvas. |
+| `Ctrl+D` | Duplicate the selection (molecules get a new editor line). |
 | `Ctrl+Z`, `Ctrl+Shift+Z` / `Ctrl+Y` | Undo, redo. |
 | `Ctrl` + wheel | Zoom. |
 | `Ctrl` while dragging | Horizontal or vertical only (items, arrows, arrow ends, atom rotation). |

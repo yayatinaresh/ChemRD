@@ -2,7 +2,8 @@
 
 [← User guide](README.md)
 
-The panel on the right of the window shows data for the molecule selected on
+Press **Properties** at the top right of the canvas to open the panel (press
+it again to hide it; it starts hidden). It shows data for the molecule selected on
 the canvas (or the selected tile): computed properties, PubChem data, ions,
 isotope patterns, candidate fragments and reference mass spectra. What you
 need for a paper or an SI can be pasted straight under the structure.
@@ -168,7 +169,8 @@ them.
 ## Worked example: characterisation data for aspirin
 
 1. Type `CC(=O)Oc1ccccc1C(=O)O aspirin` and press `Ctrl+Enter`.
-2. Click the structure on the canvas. The panel shows C9H8O4, MW 180.16.
+2. Click the structure on the canvas and press **Properties**. The panel
+   shows C9H8O4, MW 180.16.
 3. Press **Fetch from PubChem**. CAS 50-78-2, the melting points and the
    GHS data appear.
 4. Tick Formula, Molecular weight, CAS number and Melting Point;

@@ -33,9 +33,13 @@ no ChemDraw licence.
   (`A + B -[H_2 ; Pd/C | 80 °C]-> C`), structures on arrows, and **branches**.
 - A **canvas** with a ChemDraw-like tool palette: reaction, equilibrium,
   resonance, retrosynthetic and curved (electron-pushing) arrows that stay
-  attached to molecules, and text with sub- and superscripts.
+  attached to molecules, and text with sub- and superscripts or inline
+  LaTeX math.
 - **Structure editing**: rotate or flip part of a molecule or all of it, show
   lone pairs, hydrogens and carbon labels, and clean up the layout.
+- **Mechanism steps**: change bond orders, take off or add H⁺, delete atoms,
+  set charges and join two molecules with a bond. Charges follow the
+  electrons (O–H → O⁻, C=O → C–O⁻).
 
 **Data**
 - A **properties panel**: formula, masses, elemental analysis, logP, TPSA,
@@ -54,20 +58,22 @@ no ChemDraw licence.
 ## Install and run
 
 ```bash
-micromamba create -n chemrd -c conda-forge python=3.12 rdkit pyside6   # or conda / mamba
+micromamba create -n chemrd -c conda-forge python=3.12 rdkit pyside6 matplotlib   # or conda / mamba
 micromamba activate chemrd
 git clone https://github.com/yayatinaresh/ChemRD.git
 cd ChemRD
 python chemrd.py
 ```
 
-With pip instead: `pip install rdkit PySide6`. Launchers, standalone builds
+With pip instead: `pip install rdkit PySide6 matplotlib` (matplotlib is
+optional, for LaTeX in texts). Launchers, standalone builds
 and fixes for install problems are in [Installation](docs/installation.md).
 
 ## A first figure in five minutes
 
-**1. Type molecules.** Replace the example in the editor with one molecule per
-line, `SMILES  name`:
+**1. Type molecules.** The editor starts empty. Type one molecule per line,
+`SMILES  name` (press **Example** above the editor to see every feature
+written out, and again to get your own text back):
 
 ```
 OCc1ccc(C=O)o1         HMF
@@ -88,7 +94,8 @@ the canvas and drag from HMF to BHMF. With the arrow selected, type
 canvas (`°` is on the symbol bar at the bottom). Move the molecules: the
 arrow follows.
 
-**4. Add data.** Click HMF. In the panel on the right, tick what you want
+**4. Add data.** Click HMF and press **Properties** (top right of the
+canvas) to open the properties panel. Tick what you want
 (formula and MW are ticked already) and press **Paste below molecule**. On the
 **Mass spec** tab, choose `[M + H]+` and press **Paste HRMS line**.
 
@@ -126,13 +133,16 @@ The [user guide](docs/README.md) covers everything in detail:
 | `Fe_{12}` | Fe₁₂ | | `SO_4^{2-}` | SO₄²⁻ |
 | `H^+` | H⁺ | | `fr\_ester` | fr_ester (literal `_`) |
 
+Anything else as LaTeX math: `l"\Delta G^\circ_{298}"`, `l"\frac{k_B T}{h}"`
+(see [LaTeX in text](docs/input.md#latex-in-text)).
+
 **Scheme syntax:** `A + B -[above ; second line | below]-> C -> D`, an
 `@SMILES` entry draws a structure on the arrow, and a following
 `> C -[...]-> E` line adds a branch (`>v` down, `>^` up).
 
 **Keys:** `Ctrl+Enter` run · `Esc` select tool · `Del` delete ·
 `Ctrl+Z` / `Ctrl+Y` undo / redo · arrow keys nudge (`Shift` ×10) ·
-`Ctrl`+drag horizontal/vertical only · `Shift`+drag 15° steps ·
+`Ctrl+D` duplicate · `Ctrl`+drag horizontal/vertical only · `Shift`+drag 15° steps ·
 `Ctrl`+wheel zoom. All of them: [Keyboard and mouse](docs/canvas.md#keyboard-and-mouse).
 
 ## Checking an installation
