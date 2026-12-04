@@ -13,6 +13,7 @@ Usage:
     python chemrd.py [molecules.smi]
 """
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -21,18 +22,25 @@ import urllib.request
 
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdDepictor, rdFMCS, rdCIPLabeler
-from rdkit.Geometry import Point3D
+from rdkit.Geometry import Point2D, Point3D
 from rdkit.Chem.Draw import rdMolDraw2D
 
 import re
-from PySide6.QtGui import QShortcut, QKeySequence
-from PySide6.QtCore import Qt, QTimer, QByteArray, QMimeData, QSize, QThread, Signal
+from PySide6.QtGui import (
+    QShortcut, QKeySequence, QAction, QActionGroup, QColor, QIcon, QImage, QPainter,
+    QPainterPath, QPainterPathStroker, QPen, QPixmap,
+)
+from PySide6.QtCore import (
+    Qt, QTimer, QByteArray, QMimeData, QPointF, QRectF, QSize, QThread, Signal,
+)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
     QFormLayout, QPlainTextEdit, QLineEdit, QComboBox, QPushButton, QLabel,
     QScrollArea, QGridLayout, QFrame, QFileDialog, QDoubleSpinBox, QSpinBox,
-    QMessageBox, QCheckBox,
+    QMessageBox, QCheckBox, QGraphicsItem, QGraphicsScene, QGraphicsView, QStyle,
+    QTabWidget, QGraphicsRectItem, QToolButton,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtSvgWidgets import QSvgWidget
 
 
@@ -72,12 +80,20 @@ Cc1ccc(C)o1            DMF
 # a structure on the arrow: start the entry with @ and a SMILES, e.g.  -[@C=O ; cat. | 100 C]->
 # a species needs only its SMILES; the name after it is optional and is shown under the structure
 O=Cc1ccco1 furfural + N -[MeOH | 25 C]-> OC(N)c1ccco1 hemiaminal -[-H_2O]-> N=Cc1ccco1 imine -[H_2 ; cat. | 80 C]-> NCc1ccco1 furfurylamine
+
+# Branches: a line starting with > continues the scheme above from one of its species
+# (by name or SMILES), with a vertical arrow; >v forces down, >^ up
+O=Cc1ccc(CO)o1 HMF -[H_2 | Pt]-> OCc1ccc(CO)o1 BHMF -[H_2]-> OCC1CCC(CO)O1 BHMTHF
+> HMF -[O_2 | Au]-> O=Cc1ccc(C=O)o1 DFF -[O_2]-> OC(=O)c1ccc(C(=O)O)o1 FDCA
+>^ HMF -[H_2O | H^+]-> CC(=O)CCC(=O)O levulinic acid
 """
 
 
 # ---------------------------------------------------------------- chemistry
 _ROT = re.compile(r"^(.*?)\s*\(\s*([-+]?\d+(?:\.\d+)?)\s*(?:deg)?\s*\)\s*$", re.I)
-_ARROW = re.compile(r"\s*-(?:\[(.*?)\])?->\s*")  # "->" or "-[above | below]->"
+# "-[above | below]->", or a bare "->" with spaces around it (so that a dative
+# bond inside a SMILES, [NH3]->[Fe], is not taken for an arrow)
+_ARROW = re.compile(r"\s*-\[(.*?)\]->\s*|(?:^|\s+)->(?:\s+|$)")
 
 
 def parse_entry(text, idx=0):
@@ -126,24 +142,118 @@ def parse_scheme(line):
             nodes.append({"type": "sp", "name": "" if name == "mol0" else name,
                           "smi": smi, "angle": angle})
         if k < len(labels):
-            lab = labels[k] or ""
-            above, _, below = lab.partition("|")
-            nodes.append({"type": "arrow",
-                          "above": [t.strip() for t in above.split(";") if t.strip()],
-                          "below": [t.strip() for t in below.split(";") if t.strip()]})
+            nodes.append(_arrow_node(labels[k]))
     return nodes
 
 
+def _arrow_node(lab):
+    above, _, below = (lab or "").partition("|")
+    return {"type": "arrow",
+            "above": [t.strip() for t in above.split(";") if t.strip()],
+            "below": [t.strip() for t in below.split(";") if t.strip()]}
+
+
+def parse_branch(line):
+    """'> ref -[...]-> product ...' -> {"dir", "ref", "arrow", "nodes"}.
+    ref names (or gives the SMILES of) a species earlier in the scheme; the
+    first arrow is drawn vertically from it. '>v' forces down, '>^' up."""
+    body = line[1:]
+    direction = "auto"
+    if body[:1] in ("^", "v") and body[1:2].isspace():
+        direction = "up" if body[0] == "^" else "down"
+        body = body[1:]
+    m = _ARROW.search(body)
+    ref = body[:m.start()].strip() if m else ""
+    if not m or not ref:
+        raise ValueError("branch line must be  > species -[...]-> product ...\n" + line)
+    nodes = parse_scheme(body[m.end():])
+    if not nodes or nodes[0]["type"] != "sp":
+        raise ValueError("branch from '%s' needs a product after its first arrow" % ref)
+    return {"dir": direction, "ref": ref, "arrow": _arrow_node(m.group(1)), "nodes": nodes}
+
+
 def parse_document(text):
-    """Editor text -> ordered items: ("mol", name, smi, angle) or ("scheme", nodes)."""
+    """Editor text -> ordered items: ("mol", name, smi, angle),
+    ("scheme", nodes, branches) or ("error", message)."""
     items, n = [], 0
     for line in _clean_lines(text):
-        if _ARROW.search(line):
-            items.append(("scheme", parse_scheme(line)))
+        if line.startswith(">"):  # a branch of the scheme just above
+            if not items or items[-1][0] != "scheme":
+                items.append(("error", "a branch line (>) must follow a scheme line:\n" + line))
+                continue
+            try:
+                items[-1][2].append(parse_branch(line))
+            except ValueError as e:
+                items[-1][2].append({"error": str(e)})
+        elif _ARROW.search(line):
+            items.append(("scheme", parse_scheme(line), []))
         else:
             items.append(("mol",) + parse_entry(line, n))
             n += 1
     return items
+
+
+def find_species(segs, ref):
+    """(segment, node index) of the species a branch starts from: matched by
+    name, then case-insensitively, then by SMILES; the latest one wins."""
+    cands = [(s, i, n) for s, seg in enumerate(segs)
+             for i, n in enumerate(seg) if n["type"] == "sp"][::-1]
+    for same in (lambda a: a == ref, lambda a: a.lower() == ref.lower()):
+        for s, i, n in cands:
+            if n["name"] and same(n["name"]):
+                return s, i
+    m = Chem.MolFromSmiles(ref.split()[0])
+    if m is not None:
+        can = Chem.MolToSmiles(m)
+        for s, i, n in cands:
+            m2 = Chem.MolFromSmiles(n["smi"])
+            if m2 is not None and Chem.MolToSmiles(m2) == can:
+                return s, i
+    return None
+
+
+CANVAS_TAG = "#@canvas "
+
+
+def split_canvas_state(text):
+    """File text -> (editor text, canvas state or None). The canvas layout is
+    kept in the .smi file as one '#@canvas {json}' comment line."""
+    keep, state = [], None
+    for ln in text.splitlines():
+        if ln.startswith(CANVAS_TAG):
+            try:
+                state = json.loads(ln[len(CANVAS_TAG):])
+            except ValueError:
+                pass
+        else:
+            keep.append(ln)
+    return "\n".join(keep).rstrip("\n") + "\n", state
+
+
+STYLE_TAG = "#@style "
+
+
+def split_style(text):
+    """File text -> (text without it, the '#@style {json}' line's style or None)."""
+    keep, style = [], None
+    for ln in text.splitlines():
+        if ln.startswith(STYLE_TAG):
+            try:
+                style = json.loads(ln[len(STYLE_TAG):])
+            except ValueError:
+                pass
+        else:
+            keep.append(ln)
+    return "\n".join(keep) + "\n", style
+
+
+def join_canvas_state(text, state, style=None):
+    text = text.rstrip("\n") + "\n"
+    if style and style.get("name") != "ACS 1996":
+        text += STYLE_TAG + json.dumps(style, separators=(",", ":"), ensure_ascii=False) + "\n"
+    if state and (state.get("pos") or state.get("arrows") or state.get("texts")):
+        text += CANVAS_TAG + json.dumps(state, separators=(",", ":")) + "\n"
+    return text
 
 
 def make_template(core):
@@ -482,43 +592,253 @@ class LookupThread(QThread):
 _ORGANIC = {1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 34, 35, 53}
 
 
+# ---------------------------------------------------------------- journal styles
+PT_PER_CM = 72.0 / 2.54
+# bond: fixed bond length (pt), line: line width (pt), font: atom label size
+# (pt, whole points: RDKit's fixed font size is an integer), spacing: double
+# bond spacing as a fraction of the bond length. 1 pt = 1 px in the SVG.
+STYLES = {
+    "ACS 1996": {"bond": 14.4, "line": 0.6, "font": 10, "spacing": 0.18,
+                 "source": "ACS 1996 document settings: 14.4 pt (0.508 cm) bonds, 0.6 pt lines, "
+                           "10 pt labels, 18% bond spacing (RDKit's ACS 1996 preset)"},
+    "Nature": {"bond": round(0.381 * PT_PER_CM, 2), "line": round(0.021 * PT_PER_CM, 2),
+               "font": 6, "spacing": 0.18,
+               "source": "Nature Portfolio style guide for chemical structures: fixed length "
+                         "0.381 cm, line width 0.021 cm, bond spacing 18%, Arial/Helvetica 6 pt"},
+    "RSC": {"bond": round(0.43 * PT_PER_CM, 2), "line": round(0.016 * PT_PER_CM, 2),
+            "font": 7, "spacing": 0.20,
+            "source": "RSC journal guidelines as published: bond length 0.43 cm (12.2 pt), line "
+                      "0.016 cm, Arial/Helvetica 7 pt; 20% bond spacing as in ChemDraw's RSC "
+                      "style sheet. Check against the journal's current template."},
+    "Wiley 17 pt": {"bond": 17.0, "line": 0.75, "font": 12, "spacing": 0.18,
+                    "source": "Settings given by some Wiley journals (e.g. Chinese Journal of "
+                              "Chemistry, Magnetic Resonance in Chemistry): 17 pt bonds, 0.75 pt "
+                              "lines, Arial 12 pt, 18% bond spacing. Other Wiley journals differ."},
+}
+_STYLE = dict(STYLES["ACS 1996"], name="ACS 1996")
+
+
+def set_style(name, values=None):
+    """Make a journal style (or 'Custom' with values) the drawing style."""
+    st = dict(STYLES.get(name, STYLES["ACS 1996"]))
+    st.update(values or {})
+    st["name"] = name
+    _STYLE.clear()
+    _STYLE.update(st)
+    _CROP.clear()
+
+
+def style_font():
+    return float(_STYLE["font"])
+
+
+def style_k():
+    """Size of the current style relative to ACS 1996 (bond length ratio):
+    gaps, arrow lengths and arrowheads of schemes and arrows scale with it."""
+    return _STYLE["bond"] / 14.4
+
+
+def arrow_width():
+    """Arrow line width: 1.5 x the bond line width (0.9 pt for ACS)."""
+    return round(1.5 * _STYLE["line"], 3)
+
+
 def _svg_once(mol):
+    """Draw with the ACS 1996 preset of RDKit, re-scaled to the current
+    journal style (bond length, line width, label size, bond spacing)."""
     d = rdMolDraw2D.MolDraw2DSVG(-1, -1)
-    if mol.GetNumBonds() == 0:
-        # NH3, H2O, CH4, ions...: the ACS preset needs a bond to size itself
-        # from, so apply the same preset with RDKit's standard 1.5 bond length
-        rdMolDraw2D.SetACS1996Mode(d.drawOptions(), 1.5)
-        d.DrawMolecule(mol)
-    else:
-        rdMolDraw2D.DrawMoleculeACS1996(d, mol)
+    if mol.GetNumBonds() == 0:  # NH3, H2O, ions...: size as for RDKit's 1.5 bonds
+        mbl = 1.5
+    else:  # the molecule's mean bond length, as DrawMoleculeACS1996 does
+        conf = mol.GetConformer()
+        mbl = sum((conf.GetAtomPosition(b.GetBeginAtomIdx())
+                   - conf.GetAtomPosition(b.GetEndAtomIdx())).Length()
+                  for b in mol.GetBonds()) / mol.GetNumBonds() or 1.5
+    o = d.drawOptions()
+    rdMolDraw2D.SetACS1996Mode(o, mbl)
+    f = _STYLE["bond"] / mbl
+    o.fixedBondLength = f
+    o.scalingFactor = f
+    o.bondLineWidth = _STYLE["line"]
+    o.fixedFontSize = int(round(_STYLE["font"]))
+    o.multipleBondOffset = _STYLE["spacing"]
+    d.DrawMolecule(mol)
     d.FinishDrawing()
-    return d.GetDrawingText()
+    pts = []
+    for i in range(mol.GetNumAtoms()):
+        q = d.GetDrawCoords(i)
+        pts.append((q.x, q.y))
+    return d.GetDrawingText(), pts
 
 
 def _bad(svg):
     return "nan" in svg or "-2147483648" in svg
 
 
-def svg_text(mol):
+def svg_text(mol, with_coords=False):
+    """ACS 1996 SVG of a molecule with 2D coordinates; with_coords: also the
+    atom positions in the SVG, [(x, y)] by atom index."""
     # RDKit gives bare metal ions (Fe3+, Cu2+) a radical electron: no dot for those
     for a in mol.GetAtoms():
         if a.GetNumRadicalElectrons() and a.GetAtomicNum() not in _ORGANIC:
             a.SetNumRadicalElectrons(0)
-    txt = _svg_once(mol)
+    txt, pts = _svg_once(mol)
     if _bad(txt):
         # RDKit bug: a radical on a terminal atom of a perfectly horizontal
         # bond (e.g. C[CH2]) yields NaN coordinates. A small tilt avoids it.
         for ang in (4, 8, 15, 25, 40, 60, 90):
             m2 = Chem.Mol(mol)
             rotate_coords(m2, ang)
-            t2 = _svg_once(m2)
+            t2, p2 = _svg_once(m2)
             if not _bad(t2):
-                txt = t2
+                txt, pts = t2, p2
                 break
         else:
             raise ValueError("RDKit cannot draw this species")
     # drop RDKit's white background rectangle so SVGs are transparent
-    return re.sub(r"<rect[^>]*fill:#FFFFFF[^>]*>\s*</rect>", "", txt, count=1)
+    txt = re.sub(r"<rect[^>]*fill:#FFFFFF[^>]*>\s*</rect>", "", txt, count=1)
+    return (txt, pts) if with_coords else txt
+
+
+_LP_ELEMENTS = {5, 6, 7, 8, 9, 15, 16, 17, 33, 34, 35, 52, 53}
+
+
+def lone_pair_count(atom):
+    """Non-bonding electron pairs of a main-group atom from its valence shell."""
+    if atom.GetAtomicNum() not in _LP_ELEMENTS:
+        return 0
+    n = (Chem.GetPeriodicTable().GetNOuterElecs(atom.GetAtomicNum()) - atom.GetFormalCharge()
+         - atom.GetTotalValence() - atom.GetNumRadicalElectrons())
+    return max(0, n // 2)
+
+
+def _angdist(a, b):
+    d = abs(a - b) % (2 * math.pi)
+    return min(d, 2 * math.pi - d)
+
+
+def label_boxes(svg):
+    """{atom index: (x0, y0, x1, y1)} of the atom labels RDKit drew (its
+    label glyphs are paths of class 'atom-N')."""
+    boxes = {}
+    for i, d in re.findall(r"<path class='atom-(\d+)' d='([^']*)'", svg):
+        v = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", d)]
+        xs, ys = v[0::2], v[1::2]
+        if xs and ys:
+            b = boxes.get(int(i), (1e9, 1e9, -1e9, -1e9))
+            boxes[int(i)] = (min(b[0], *xs), min(b[1], *ys), max(b[2], *xs), max(b[3], *ys))
+    return boxes
+
+
+def lone_pair_dots(mol, pts, atoms, boxes=None):
+    """Dots (x, y) for the lone pairs of the given atoms of a drawn molecule
+    (pts: atom positions in the SVG, y down; boxes: label_boxes). Pairs go
+    where nothing else is: away from the bonds, the H of the label (OH, NH2)
+    and the charge, just outside the label."""
+    out, boxes = [], boxes or {}
+    for i in atoms:
+        a = mol.GetAtomWithIdx(i)
+        n = lone_pair_count(a)
+        if not n:
+            continue
+        cx, cy = pts[i]
+        occ = [math.atan2(pts[b.GetIdx()][1] - cy, pts[b.GetIdx()][0] - cx)
+               for b in a.GetNeighbors()]
+        if a.GetTotalNumHs():  # RDKit writes the H on the side away from the bonds
+            vx, vy = sum(math.cos(t) for t in occ), sum(math.sin(t) for t in occ)
+            if not occ:  # as RDKit: H2O, HO-, HCl but NH3, CH4
+                occ.append(math.pi if a.GetAtomicNum() in (8, 9, 16, 17, 34, 35, 52, 53) else 0.0)
+            elif abs(vx) >= 0.3 * math.hypot(vx, vy):
+                occ.append(math.pi if vx > 1e-6 else 0.0)
+            else:
+                occ.append(-math.pi / 2 if vy > 0 else math.pi / 2)
+        if a.GetFormalCharge():
+            occ.append(-math.pi / 4)  # the charge sits top right
+        box = boxes.get(i)
+        chosen = []
+        for _ in range(n):
+            def score(t):
+                taken = occ + chosen
+                d = min(_angdist(t, o) for o in taken) if taken else math.pi
+                return d + (0.45 if abs(math.sin(2 * t)) < 1e-6 else 0.0)  # prefer N/E/S/W
+            chosen.append(max((k * math.pi / 4 for k in range(8) if k * math.pi / 4 not in chosen),
+                              key=score))
+        k = style_font() / 10.0
+        for t in chosen:
+            ux, uy = math.cos(t), math.sin(t)
+            if box is None:  # a bare vertex (carbanion)
+                r = 4.5 * k
+            else:  # where the ray from the atom leaves the label, plus a gap
+                ts = []
+                if abs(ux) > 1e-6:
+                    ts.append(((box[2] if ux > 0 else box[0]) - cx) / ux)
+                if abs(uy) > 1e-6:
+                    ts.append(((box[3] if uy > 0 else box[1]) - cy) / uy)
+                r = max(0.0, min(ts)) + (2.4 if abs(ux) > 0.9 else 2.6) * k
+            px, py = cx + r * ux, cy + r * uy
+            for sgn in (1, -1):
+                out.append((px - sgn * 1.75 * k * uy, py + sgn * 1.75 * k * ux))
+    return out
+
+
+def _pad_svg(svg, left, top, right, bottom):
+    """Enlarge an RDKit SVG by the given margins, moving its content."""
+    w, h, body = _svg_size_body(svg)
+    head = re.search(r"<svg[^>]*>", svg, re.S).group(0)
+    W, H = w + left + right, h + top + bottom
+    new = re.sub(r"width=.[0-9.]+(px)?.", "width='%.1fpx'" % W, head, count=1)
+    new = re.sub(r"height=.[0-9.]+(px)?.", "height='%.1fpx'" % H, new, count=1)
+    new = re.sub(r"viewBox=.[^'\"]*.", "viewBox='0 0 %.1f %.1f'" % (W, H), new, count=1)
+    return (svg[:svg.index(head)] + new
+            + '<g transform="translate(%.2f,%.2f)">%s</g>\n</svg>\n' % (left, top, body))
+
+
+def _carbon_label(a, conf):
+    h = a.GetTotalNumHs()
+    hs = ("H" + ("<sub>%d</sub>" % h if h > 1 else "")) if h else ""
+    if hs and a.GetDegree() == 1:  # a terminal CH3 pointing left reads H3C
+        nb = a.GetNeighbors()[0]
+        if conf.GetAtomPosition(nb.GetIdx()).x > conf.GetAtomPosition(a.GetIdx()).x + 0.1:
+            return hs + "C"
+    return "C" + hs
+
+
+def render_mol(mol, edit=None, cip=False):
+    """A molecule with 2D coordinates -> (svg, [(x, y)] atom positions in it),
+    with the canvas edits applied: "coords" (replacement 2D coordinates),
+    "hs" (atoms whose H are drawn), "cl" (carbons drawn with their label),
+    "lp" (atoms drawn with their lone pairs)."""
+    m = Chem.Mol(mol)
+    e = edit or {}
+    n = m.GetNumAtoms()
+    xy = e.get("coords")
+    if xy and len(xy) == n and m.GetNumConformers():
+        conf = m.GetConformer()
+        for i, (x, y) in enumerate(xy):
+            conf.SetAtomPosition(i, Point3D(x, y, 0.0))
+    if cip:
+        annotate_cip(m)
+    hs = tuple(i for i in e.get("hs", []) if i < n)
+    if hs and m.GetNumConformers():
+        m = Chem.AddHs(m, onlyOnAtoms=hs, addCoords=True)
+    for i in e.get("cl", []):
+        if i < n and m.GetAtomWithIdx(i).GetAtomicNum() == 6 and m.GetNumConformers():
+            m.GetAtomWithIdx(i).SetProp("atomLabel", _carbon_label(m.GetAtomWithIdx(i),
+                                                                   m.GetConformer()))
+    svg, pts = svg_text(m, True)
+    lp = [i for i in e.get("lp", []) if i < n]
+    dots = lone_pair_dots(m, pts, lp, label_boxes(svg)) if lp else []
+    if dots:
+        svg = svg.replace("</svg>", "\n".join(
+            '<circle cx="%.2f" cy="%.2f" r="%.2f" fill="#000000"/>'
+            % (d[0], d[1], max(0.5, 0.8 * style_font() / 10.0)) for d in dots) + "\n</svg>")
+        w, h, _ = _svg_size_body(svg)
+        pad = [max(0.0, 2.0 - min(d[0] for d in dots)), max(0.0, 2.0 - min(d[1] for d in dots)),
+               max(0.0, max(d[0] for d in dots) + 2.0 - w), max(0.0, max(d[1] for d in dots) + 2.0 - h)]
+        if any(pad):
+            svg = _pad_svg(svg, *pad)
+            pts = [(x + pad[0], y + pad[1]) for x, y in pts]
+    return svg, pts[:n]
 
 
 def combine_svgs(svgs, gap=30.0):
@@ -605,82 +925,421 @@ def _svg_size_body(svg):
     return w, h, body
 
 
-def compose_scheme(nodes, show_names=True, size=10.0):
-    """nodes (species with an "svg" key, plus signs, arrows) -> one SVG row.
-    Structures are centred on the arrow line; conditions are real <text>."""
-    gap, lh = 12.0, size * 1.25
+def _ent_h(e, lh):  # height of one arrow-label entry: text line or structure
+    return lh if isinstance(e, str) else _svg_size_body(e["svg"])[1] + 6.0
+
+
+def _ent_w(e, size):
+    return text_width(e, size) if isinstance(e, str) else _svg_size_body(e["svg"])[0]
+
+
+def _hrow(nodes, has_names, size):
+    """One horizontal row of a scheme, laid out with its arrow line at y = 0.
+    Returns {"out": svg elements, "width", "top", "bottom", "boxes"}, boxes
+    mapping node index -> (centre x, structure top, bottom incl. name, x0, x1)."""
+    ks = style_k()  # (k counts the species below)
+    gap, lh = 12.0 * ks, size * 1.25
     sp = [n for n in nodes if n["type"] == "sp"]
     sizes = [_svg_size_body(n["svg"]) for n in sp]
     arrows = [n for n in nodes if n["type"] == "arrow"]
     h_sp = max([z[1] for z in sizes] or [30.0])
-
-    def ent_h(e):  # height of one label entry: text line or structure
-        return lh if isinstance(e, str) else _svg_size_body(e["svg"])[1] + 6.0
-
-    def ent_w(e):
-        return text_width(e, size) if isinstance(e, str) else _svg_size_body(e["svg"])[0]
-
-    need_up = max([sum(ent_h(e) for e in n["above"]) + 5 for n in arrows] or [0.0])
-    need_dn = max([sum(ent_h(e) for e in n["below"]) + 5 for n in arrows] or [0.0])
-    has_names = show_names and any(n["name"] for n in sp)
-    y0 = max(h_sp / 2.0, need_up)
-    y_label = y0 + h_sp / 2.0 + 4 + size
-    bottom = y0 + max(h_sp / 2.0, need_dn)
-    if has_names:
+    need_up = max([sum(_ent_h(e, lh) for e in n["above"]) + 5 for n in arrows] or [0.0])
+    need_dn = max([sum(_ent_h(e, lh) for e in n["below"]) + 5 for n in arrows] or [0.0])
+    named = has_names and any(n["name"] for n in sp)
+    y_label = h_sp / 2.0 + 4 + size
+    top, bottom = -max(h_sp / 2.0, need_up), max(h_sp / 2.0, need_dn)
+    if named:
         bottom = max(bottom, y_label + 4)
 
-    out, x, k = [], 0.0, 0
-    for n in nodes:
+    out, boxes, x, k = [], {}, 0.0, 0
+    for i, n in enumerate(nodes):
         if n["type"] == "sp":
             w, h, body = sizes[k]
             k += 1
-            lw = text_width(n["name"], size) if (has_names and n["name"]) else 0.0
+            lw = text_width(n["name"], size) if (named and n["name"]) else 0.0
             slot = max(w, lw)
             out.append('<g transform="translate(%.1f,%.1f)">%s</g>'
-                       % (x + (slot - w) / 2.0, y0 - h / 2.0, body))
+                       % (x + (slot - w) / 2.0, -h / 2.0, body))
             if lw:
                 out.append(text_svg(n["name"], x + slot / 2.0, y_label, size))
+            boxes[i] = (x + slot / 2.0, -h / 2.0, (y_label + 3.0) if lw else h / 2.0,
+                        x, x + slot)
             x += slot
         elif n["type"] == "plus":
             x += gap
-            out.append(text_svg("+", x + 3.5, y0 + size * 0.42, size * 1.2))
-            x += 7.0 + gap
+            out.append(text_svg("+", x + 3.5 * ks, size * 0.42, size * 1.2))
+            x += 7.0 * ks + gap
         else:
             lines = n["above"] + n["below"]
-            length = max(60.0, max([ent_w(t) for t in lines] or [0.0]) + 16.0)
+            length = max(60.0 * ks, max([_ent_w(t, size) for t in lines] or [0.0]) + 16.0 * ks)
             x += gap
             xa, xb = x, x + length
-            out.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#000000" '
-                       'stroke-width="0.9"/>' % (xa, y0, xb - 5.0, y0))
-            out.append('<polygon points="%.1f,%.1f %.1f,%.1f %.1f,%.1f" fill="#000000"/>'
-                       % (xb, y0, xb - 7.0, y0 - 2.8, xb - 7.0, y0 + 2.8))
-            xm = (xa + xb) / 2.0
-            cur = y0 - 4.0  # stack upward, nearest entry to the arrow is the last one
-            for e in reversed(n["above"]):
-                if isinstance(e, str):
-                    out.append(text_svg(e, xm, cur, size))
-                    cur -= lh
-                else:
-                    w, h, body = _svg_size_body(e["svg"])
-                    out.append('<g transform="translate(%.1f,%.1f)">%s</g>'
-                               % (xm - w / 2.0, cur + 3.0 - h, body))
-                    cur -= h + 6.0
-            cur = y0 + 4.0  # stack downward
-            for e in n["below"]:
-                if isinstance(e, str):
-                    out.append(text_svg(e, xm, cur + size * 0.85, size))
-                    cur += lh
-                else:
-                    w, h, body = _svg_size_body(e["svg"])
-                    out.append('<g transform="translate(%.1f,%.1f)">%s</g>'
-                               % (xm - w / 2.0, cur + 3.0, body))
-                    cur += h + 6.0
+            out.append('<line x1="%.1f" y1="0.0" x2="%.1f" y2="0.0" stroke="#000000" '
+                       'stroke-width="%g"/>' % (xa, xb - 5.0 * ks, arrow_width()))
+            out.append('<polygon points="%.1f,0.0 %.1f,%.1f %.1f,%.1f" fill="#000000"/>'
+                       % (xb, xb - 7.0 * ks, -2.8 * ks, xb - 7.0 * ks, 2.8 * ks))
+            out.extend(_labels_h((xa + xb) / 2.0, 0.0, n["above"], n["below"], size,
+                                 4.0 * ks)[0])
             x = xb + gap
-    width, height = x + 8.0, bottom + 8.0
+    return {"out": out, "width": x, "top": top, "bottom": bottom, "boxes": boxes}
+
+
+def _labels_h(xm, y, above, below, size, gap=4.0):
+    """Label entries (text or {"svg"} structures) stacked above and below a
+    horizontal arrow at height y, centred on xm. The entry nearest the arrow
+    is the last of 'above' and the first of 'below'.
+    Returns (svg elements, [(x0, y0, x1, y1)] boxes)."""
+    lh, out, boxes = size * 1.25, [], []
+    cur = y - gap
+    for e in reversed(above):
+        w = _ent_w(e, size)
+        if isinstance(e, str):
+            out.append(text_svg(e, xm, cur, size))
+            boxes.append((xm - w / 2.0, cur - size, xm + w / 2.0, cur + size * 0.3))
+            cur -= lh
+        else:
+            _, h, body = _svg_size_body(e["svg"])
+            out.append('<g transform="translate(%.1f,%.1f)">%s</g>'
+                       % (xm - w / 2.0, cur + 3.0 - h, body))
+            boxes.append((xm - w / 2.0, cur + 3.0 - h, xm + w / 2.0, cur + 3.0))
+            cur -= h + 6.0
+    cur = y + gap
+    for e in below:
+        w = _ent_w(e, size)
+        if isinstance(e, str):
+            out.append(text_svg(e, xm, cur + size * 0.85, size))
+            boxes.append((xm - w / 2.0, cur, xm + w / 2.0, cur + lh))
+            cur += lh
+        else:
+            _, h, body = _svg_size_body(e["svg"])
+            out.append('<g transform="translate(%.1f,%.1f)">%s</g>'
+                       % (xm - w / 2.0, cur + 3.0, body))
+            boxes.append((xm - w / 2.0, cur + 3.0, xm + w / 2.0, cur + 3.0 + h))
+            cur += h + 6.0
+    return out, boxes
+
+
+def _labels_v(x, ym, right, left, size, gap=6.0):
+    """Label entries beside a vertical arrow at x, centred on height ym:
+    'right' entries to its right, 'left' entries to its left."""
+    lh, out, boxes = size * 1.25, [], []
+    for ents, side in ((right, 1), (left, -1)):
+        cur = ym - sum(_ent_h(e, lh) for e in ents) / 2.0
+        for e in ents:
+            w = _ent_w(e, size)
+            xc = x + side * (gap + w / 2.0)
+            if isinstance(e, str):
+                out.append(text_svg(e, xc, cur + size * 0.85, size))
+                boxes.append((xc - w / 2.0, cur, xc + w / 2.0, cur + lh))
+                cur += lh
+            else:
+                _, h, body = _svg_size_body(e["svg"])
+                out.append('<g transform="translate(%.1f,%.1f)">%s</g>'
+                           % (xc - w / 2.0, cur + 3.0, body))
+                boxes.append((xc - w / 2.0, cur + 3.0, xc + w / 2.0, cur + 3.0 + h))
+                cur += h + 6.0
+    return out, boxes
+
+
+def _lead_box(nodes, row):
+    """Box around the species before a row's first arrow (the branch product)."""
+    bx = []
+    for i, n in enumerate(nodes):
+        if n["type"] == "arrow":
+            break
+        if n["type"] == "sp":
+            bx.append(row["boxes"][i])
+    x0, x1 = min(b[3] for b in bx), max(b[4] for b in bx)
+    return ((x0 + x1) / 2.0, min(b[1] for b in bx), max(b[2] for b in bx), x0, x1)
+
+
+def _varrow(x, y1, y2, right, left, size):
+    """Vertical arrow from y1 to y2; label entries stacked beside its middle,
+    the 'above' part on the right and the 'below' part on the left."""
+    sgn, k = (1 if y2 > y1 else -1), style_k()
+    out = ['<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#000000" '
+           'stroke-width="%g"/>' % (x, y1, x, y2 - 5.0 * k * sgn, arrow_width()),
+           '<polygon points="%.1f,%.1f %.1f,%.1f %.1f,%.1f" fill="#000000"/>'
+           % (x, y2, x - 2.8 * k, y2 - 7.0 * k * sgn, x + 2.8 * k, y2 - 7.0 * k * sgn)]
+    return out + _labels_v(x, (y1 + y2) / 2.0, right, left, size, 6.0 * k)[0]
+
+
+def _overlap(a, b, margin=14.0):
+    return a[0] < b[1] + margin and b[0] < a[1] + margin
+
+
+def compose_scheme(nodes, show_names=True, size=10.0, branches=()):
+    """nodes (species with an "svg" key, plus signs, arrows) -> one SVG.
+    Structures are centred on the arrow line; conditions are real <text>.
+
+    branches: [{"parent": (segment, node index), "dir": auto|down|up,
+    "arrow": arrow node, "nodes": row nodes}], segment 0 being the main row
+    and segment i the i-th branch. Each branch is a row of its own, joined to
+    its parent species by a vertical arrow; rows are packed below (or above)
+    the main row wherever the branch and its arrow fit."""
+    segs = [nodes] + [b["nodes"] for b in branches]
+    has_names = show_names and any(n["name"] for s in segs for n in s if n["type"] == "sp")
+    rows = [_hrow(s, has_names, size) for s in segs]
+    lh = size * 1.25
+    row_of, xoff = [0], [0.0]
+    occ = {0: [(0.0, rows[0]["width"])]}  # row -> occupied x intervals
+    gocc = {}  # gap g (between rows g and g+1) -> x intervals taken by vertical arrows
+    links = []
+    for i, b in enumerate(branches, 1):
+        ps, pi = b["parent"]
+        if ps >= i:
+            raise ValueError("a branch can only start from an earlier species")
+        rp, pbox = row_of[ps], rows[ps]["boxes"][pi]
+        xp = xoff[ps] + pbox[0]
+        lead = _lead_box(segs[i], rows[i])
+        x0 = xp - lead[0]
+        span = (x0, x0 + rows[i]["width"])
+        rw = max([_ent_w(e, size) for e in b["arrow"]["above"]] or [-6.0]) + 10.0
+        lw = max([_ent_w(e, size) for e in b["arrow"]["below"]] or [-6.0]) + 10.0
+        col = (xp - lw, xp + rw)
+        placed = None
+        for d in ({"auto": ("down", "up")}.get(b["dir"], (b["dir"],))):
+            step = 1 if d == "down" else -1
+            r = rp + step
+            while True:  # walk away from the parent until the branch fits
+                g = min(r, r - step)
+                if any(_overlap(col, iv) for iv in occ.get(r, []) + gocc.get(g, [])):
+                    break  # the arrow itself would run into something
+                if not any(_overlap(span, iv) for iv in occ.get(r, [])):
+                    placed = r
+                    break
+                r += step
+            if placed is not None:
+                break
+        if placed is None:
+            pn = segs[ps][pi]
+            raise ValueError("no room for a branch from '%s' (one goes down and one up "
+                             "at most; use >v or >^ to choose)" % (pn["name"] or pn["smi"]))
+        row_of.append(placed)
+        xoff.append(x0)
+        occ.setdefault(placed, []).append(span)
+        lo, hi = min(rp, placed), max(rp, placed)
+        for rr in range(lo + 1, hi):
+            occ.setdefault(rr, []).append(col)
+        for g in range(lo, hi):
+            gocc.setdefault(g, []).append(col)
+        hh = max(sum(_ent_h(e, lh) for e in b["arrow"][k]) for k in ("above", "below"))
+        links.append((i, ps, pi, rp, placed, xp, lead, col,
+                      max(30.0 * style_k(), hh + 12.0 * style_k()), b["arrow"]))
+
+    # vertical positions: each row's arrow line, rows stacked with gaps that
+    # are tall enough for the vertical arrows (and their labels) crossing them
+    rmin, rmax = min(row_of), max(row_of)
+    top = {r: min(rows[i]["top"] for i in range(len(segs)) if row_of[i] == r)
+           for r in range(rmin, rmax + 1)}
+    bot = {r: max(rows[i]["bottom"] for i in range(len(segs)) if row_of[i] == r)
+           for r in range(rmin, rmax + 1)}
+    gap = {g: 20.0 * style_k() for g in range(rmin, rmax)}
+    for ln in links:
+        for g in range(min(ln[3], ln[4]), max(ln[3], ln[4])):
+            gap[g] = max(gap[g], ln[8])
+    y0 = {rmin: -top[rmin]}
+    for r in range(rmin + 1, rmax + 1):
+        y0[r] = y0[r - 1] + bot[r - 1] + gap[r - 1] - top[r]
+
+    out = []
+    for i, row in enumerate(rows):
+        out.append('<g transform="translate(%.1f,%.1f)">\n%s\n</g>'
+                   % (xoff[i], y0[row_of[i]], "\n".join(row["out"])))
+    for i, ps, pi, rp, rc, xp, lead, col, _, arrow in links:
+        pbox = rows[ps]["boxes"][pi]
+        if rc > rp:  # down: from below the parent's name to the product's top
+            y1, y2 = y0[rp] + pbox[2] + 3.0, y0[rc] + lead[1] - 3.0
+        else:
+            y1, y2 = y0[rp] + pbox[1] - 3.0, y0[rc] + lead[2] + 3.0
+        out.extend(_varrow(xp, y1, y2, arrow["above"], arrow["below"], size))
+
+    xmin = min(xoff + [ln[7][0] for ln in links])
+    xmax = max([xoff[i] + rows[i]["width"] for i in range(len(rows))]
+               + [ln[7][1] for ln in links])
+    width, height = xmax - xmin + 8.0, y0[rmax] + bot[rmax] + 8.0
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'
             '<svg xmlns="http://www.w3.org/2000/svg" width="%.1fpx" height="%.1fpx" '
-            'viewBox="0 0 %.1f %.1f">\n<g transform="translate(4,4)">\n%s\n</g>\n</svg>\n'
-            % (width, height, width, height, "\n".join(out)))
+            'viewBox="0 0 %.1f %.1f">\n<g transform="translate(%.1f,4)">\n%s\n</g>\n</svg>\n'
+            % (width, height, width, height, 4.0 - xmin, "\n".join(out)))
+
+
+# ---------------------------------------------------------------- canvas arrows
+ARROW_KINDS = [
+    ("plain", "Reaction arrow"),
+    ("dashed", "Dashed arrow"),
+    ("equilibrium", "Equilibrium arrow"),
+    ("resonance", "Resonance (double-headed) arrow"),
+    ("retro", "Retrosynthetic arrow"),
+    ("curved", "Curved arrow, electron pair"),
+    ("fishhook", "Curved arrow, single electron (fishhook)"),
+]
+CURVED = ("curved", "fishhook")
+_STROKE = 'stroke="#000000" stroke-width="0.9" fill="none"'
+
+
+def _at(p, s, v):
+    return (p[0] + s * v[0], p[1] + s * v[1])
+
+
+def _stroke():
+    return 'stroke="#000000" stroke-width="%g" fill="none"' % arrow_width()
+
+
+def _line(a, b, extra=""):
+    return ('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" %s%s/>'
+            % (a[0], a[1], b[0], b[1], _stroke(), extra))
+
+
+def _head(tip, u, side=None, length=None, width=None):
+    """Filled arrowhead with its tip at tip, pointing along the unit vector u.
+    side: None for a full head, or a unit vector giving the one barb of a half head."""
+    length = 7.0 * style_k() if length is None else length
+    width = 2.8 * style_k() if width is None else width
+    base = _at(tip, -length, u)
+    if side is None:
+        n = (-u[1], u[0])
+        pts = (tip, _at(base, width, n), _at(base, -width, n))
+    else:
+        pts = (tip, _at(base, width * 1.3, side), _at(tip, -length * 0.6, u))
+    return '<polygon points="%s" fill="#000000"/>' % " ".join("%.1f,%.1f" % p for p in pts)
+
+
+def curve_ctrl(p0, p1, ctrl):
+    """Control point of a curved arrow: ctrl = (along, across) as fractions of
+    the chord p0->p1, so the bend follows when the ends move."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    return (p0[0] + ctrl[0] * dx - ctrl[1] * dy, p0[1] + ctrl[0] * dy + ctrl[1] * dx)
+
+
+def ctrl_from_point(p0, p1, c):
+    """Inverse of curve_ctrl."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    l2 = dx * dx + dy * dy or 1.0
+    vx, vy = c[0] - p0[0], c[1] - p0[1]
+    return [round((vx * dx + vy * dy) / l2, 3), round((-vx * dy + vy * dx) / l2, 3)]
+
+
+def arrow_elements(kind, p0, p1, ctrl=(0.5, -0.4)):
+    """SVG elements of an arrow of the given kind from p0 to p1."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    length = math.hypot(dx, dy)
+    if length < 1.0:
+        return []
+    u = (dx / length, dy / length)
+    n = (-u[1], u[0])  # with y pointing down, -n is "above" a left-to-right arrow
+    back = (-u[0], -u[1])
+    k = style_k()
+    if kind in CURVED:
+        c = curve_ctrl(p0, p1, ctrl)
+        tx, ty = p1[0] - c[0], p1[1] - c[1]
+        tl = math.hypot(tx, ty) or 1.0
+        t = (tx / tl, ty / tl)
+        end = _at(p1, (-5.0 if kind == "curved" else -3.0) * k, t)
+        out = ['<path d="M %.1f,%.1f Q %.1f,%.1f %.1f,%.1f" %s/>' % (p0 + c + end + (_stroke(),))]
+        if kind == "curved":
+            out.append(_head(p1, t))
+        else:  # the barb of a fishhook sits on the outside of the curve
+            tn = (-t[1], t[0])
+            outside = (c[0] - p1[0]) * tn[0] + (c[1] - p1[1]) * tn[1] > 0
+            out.append(_head(p1, t, tn if outside else (-tn[0], -tn[1])))
+        return out
+    if kind == "equilibrium":
+        up, lo = (-n[0], -n[1]), n
+        a0, a1 = _at(p0, 2.2 * k, up), _at(p1, 2.2 * k, up)
+        b0, b1 = _at(p0, 2.2 * k, lo), _at(p1, 2.2 * k, lo)
+        return [_line(a0, _at(a1, -3.0 * k, u)), _head(a1, u, up),
+                _line(b1, _at(b0, 3.0 * k, u)), _head(b0, back, lo)]
+    if kind == "retro":
+        off, depth, spread = 2.2 * k, 7.0 * k, 6.0 * k
+        cut = depth * off / spread  # where the shafts meet the open head
+        hb = _at(p1, -depth, u)
+        return [_line(_at(p0, off, n), _at(_at(p1, off, n), -cut, u)),
+                _line(_at(p0, -off, n), _at(_at(p1, -off, n), -cut, u)),
+                '<polyline points="%s" %s/>' % (" ".join(
+                    "%.1f,%.1f" % q for q in (_at(hb, spread, n), p1, _at(hb, -spread, n))), _stroke())]
+    if kind == "resonance":
+        return [_line(_at(p0, 5.0 * k, u), _at(p1, -5.0 * k, u)), _head(p1, u), _head(p0, back)]
+    dash = ' stroke-dasharray="4,2.5"' if kind == "dashed" else ""
+    return [_line(p0, _at(p1, -5.0 * k, u), dash), _head(p1, u)]
+
+
+def arrow_labels(kind, p0, p1, above, below, size=10.0):
+    """Conditions of a straight arrow: above/below it when it is more
+    horizontal than vertical, otherwise right/left of it, never rotated."""
+    if kind in CURVED or not (above or below):
+        return [], []
+    dbl = kind in ("equilibrium", "retro")
+    xm, ym = (p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0
+    k = style_k()
+    if abs(p1[0] - p0[0]) >= abs(p1[1] - p0[1]):
+        return _labels_h(xm, ym, above, below, size, (6.5 if dbl else 4.0) * k)
+    return _labels_v(xm, ym, above, below, size, (8.5 if dbl else 6.0) * k)
+
+
+def snap_angle(origin, q, step=15.0):
+    """q moved so the direction origin->q is a multiple of step degrees."""
+    dx, dy = q[0] - origin[0], q[1] - origin[1]
+    r = math.hypot(dx, dy)
+    a = math.radians(round(math.degrees(math.atan2(dy, dx)) / step) * step)
+    return (origin[0] + r * math.cos(a), origin[1] + r * math.sin(a))
+
+
+def snap_mods(origin, q, mods):
+    """Ctrl: horizontal or vertical only; Shift: 15 degree steps."""
+    if mods & Qt.ControlModifier:
+        return snap_angle(origin, q, 90.0)
+    if mods & Qt.ShiftModifier:
+        return snap_angle(origin, q, 15.0)
+    return q
+
+
+def axis_lock(origin, value):
+    """value moved from origin along the larger of its two offsets only."""
+    dx, dy = value.x() - origin.x(), value.y() - origin.y()
+    return QPointF(value.x(), origin.y()) if abs(dx) >= abs(dy) else QPointF(origin.x(), value.y())
+
+
+def fit_2d(moving, target, allow_mirror=True):
+    """Turn (and if that fits better, mirror) the 2D points `moving` and move
+    them onto `target` as closely as possible (least squares)."""
+    n = len(moving)
+    ct = (sum(p[0] for p in target) / n, sum(p[1] for p in target) / n)
+    best = None
+    for mirror in ((False, True) if allow_mirror else (False,)):
+        pts = [(-x, y) if mirror else (x, y) for x, y in moving]
+        cm = (sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n)
+        a = [(x - cm[0], y - cm[1]) for x, y in pts]
+        b = [(x - ct[0], y - ct[1]) for x, y in target]
+        t = math.atan2(sum(p[0] * q[1] - p[1] * q[0] for p, q in zip(a, b)),
+                       sum(p[0] * q[0] + p[1] * q[1] for p, q in zip(a, b)))
+        c, s_ = math.cos(t), math.sin(t)
+        out = [(ct[0] + c * x - s_ * y, ct[1] + s_ * x + c * y) for x, y in a]
+        err = sum((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 for p, q in zip(out, target))
+        if best is None or err < best[0] - 1e-9:
+            best = (err, out)
+    return best[1]
+
+
+def exit_point(p, q, r):
+    """Where the segment from p (inside rect r) towards q leaves r."""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    ts = []
+    if abs(dx) > 1e-9:
+        ts.append(((r.right() if dx > 0 else r.left()) - p[0]) / dx)
+    if abs(dy) > 1e-9:
+        ts.append(((r.bottom() if dy > 0 else r.top()) - p[1]) / dy)
+    t = min(ts) if ts else 0.0
+    return (p[0] + dx * t, p[1] + dy * t) if 0.0 <= t < 1.0 else p
+
+
+def wrap_svg(elements, box, standalone=False):
+    """Elements in scene coordinates -> an SVG whose viewBox is box (x, y, w, h)."""
+    x, y, w, h = box
+    head = '<?xml version="1.0" encoding="UTF-8"?>\n' if standalone else ""
+    return ('%s<svg xmlns="http://www.w3.org/2000/svg" width="%.1fpx" height="%.1fpx" '
+            'viewBox="%.1f %.1f %.1f %.1f">\n%s\n</svg>\n'
+            % (head, w, h, x, y, w, h, "\n".join(elements)))
 
 
 # ---------------------------------------------------------------- widgets
@@ -738,6 +1397,1467 @@ class Tile(QFrame):
             self.on_copy(self)
 
 
+# ---------------------------------------------------------------- canvas
+_CROP = {}
+_BLUE = QColor("#2a7de1")
+
+
+def svg_crop(svg, scale=3):
+    """Tight (x, y, w, h) of what an SVG actually draws, in its own units:
+    RDKit leaves a margin around each structure, the canvas does not."""
+    if svg in _CROP:
+        return _CROP[svg]
+    import numpy as np
+    r = QSvgRenderer(QByteArray(svg.encode()))
+    vb = r.viewBoxF()
+    w, h = max(1, math.ceil(vb.width() * scale)), max(1, math.ceil(vb.height() * scale))
+    img = QImage(w, h, QImage.Format_ARGB32)
+    img.fill(0)
+    p = QPainter(img)
+    r.render(p, QRectF(0, 0, vb.width() * scale, vb.height() * scale))
+    p.end()
+    a = np.frombuffer(img.constBits(), np.uint8, count=img.sizeInBytes())
+    a = a.reshape(h, img.bytesPerLine())[:, 3:w * 4:4]  # alpha (BGRA in memory)
+    ys, xs = np.nonzero(a > 8)
+    if len(xs):
+        x0, y0 = xs.min() / scale - 1.0, ys.min() / scale - 1.0
+        box = (x0, y0, (xs.max() + 1) / scale + 1.0 - x0, (ys.max() + 1) / scale + 1.0 - y0)
+    else:
+        box = (0.0, 0.0, vb.width(), vb.height())
+    _CROP[svg] = box
+    return box
+
+
+def _r1(v):
+    return round(v, 1)
+
+
+class MolItem(QGraphicsItem):
+    """A molecule or scheme from the editor, cropped to its ink; movable.
+    A molecule (mol given) is drawn here, with the canvas edits of its key
+    applied, and knows where its atoms are; a scheme is a fixed picture."""
+
+    def __init__(self, canvas, key, svg, mol=None):
+        super().__init__()
+        self.canvas, self.key, self.base_svg, self.mol = canvas, key, svg, mol
+        self.can = Chem.MolToSmiles(mol) if mol is not None else None
+        self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
+                      | QGraphicsItem.ItemSendsGeometryChanges)
+        self.setToolTip(key)
+        self.crop = (0.0, 0.0, 1.0, 1.0)
+        self.redraw()
+
+    def redraw(self):
+        """Draw again (after an edit). The item keeps its position; see
+        CanvasView.redraw_anchored to keep a point of the molecule in place."""
+        pts, xy = [], []
+        if self.mol is not None:
+            edit = self.canvas.edit_for(self)
+            try:
+                svg, pts = render_mol(self.mol, edit, self.canvas.cip)
+            except Exception as e:  # noqa: BLE001  a bad edit must not lose the molecule
+                self.canvas.message("Could not apply the edits of %s: %s" % (self.key, e))
+                svg, pts = render_mol(self.mol, None, self.canvas.cip)
+            xy = self.canvas.coords(self)
+        else:
+            svg = self.base_svg
+        crop = svg_crop(svg)
+        self.prepareGeometryChange()
+        self.svg, self.crop = svg, crop
+        self.renderer = QSvgRenderer(QByteArray(svg.encode()))
+        vb = self.renderer.viewBoxF()
+        self.full = QRectF(-crop[0], -crop[1], vb.width(), vb.height())
+        self.atoms = [(x - crop[0], y - crop[1]) for x, y in pts]
+        # drawing = a + s * x, b - s * y: from any bond (ACS: fixed scale)
+        self.map = None
+        if self.atoms:
+            s = 0.0
+            for bd in self.mol.GetBonds():
+                i, j = bd.GetBeginAtomIdx(), bd.GetEndAtomIdx()
+                dxy = math.hypot(xy[i][0] - xy[j][0], xy[i][1] - xy[j][1])
+                if dxy > 1e-3:
+                    s = math.hypot(self.atoms[i][0] - self.atoms[j][0],
+                                   self.atoms[i][1] - self.atoms[j][1]) / dxy
+                    break
+            s = s or 9.6
+            self.map = (self.atoms[0][0] - s * xy[0][0], self.atoms[0][1] + s * xy[0][1], s)
+        self.update()
+
+    def to_local(self, x, y):
+        """A point in molecule (RDKit) coordinates -> item coordinates."""
+        a, b, s = self.map
+        return QPointF(a + s * x, b - s * y)
+
+    def boundingRect(self):
+        return QRectF(0, 0, self.crop[2], self.crop[3])
+
+    def paint(self, painter, option, widget=None):
+        self.renderer.render(painter, self.full)
+        if self.isSelected():
+            painter.setPen(QPen(_BLUE, 0, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.boundingRect())
+        key, sel = self.canvas.atom_sel
+        if key == self.key and sel:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(42, 125, 225, 80))
+            for i in sel:
+                if i < len(self.atoms):
+                    painter.drawEllipse(QPointF(*self.atoms[i]), 5.0, 5.0)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemPositionChange:
+            value = self.canvas.locked(self, value)
+        elif change == QGraphicsItem.ItemPositionHasChanged:
+            self.canvas.mol_moved(self)
+        return super().itemChange(change, value)
+
+    def svg_elements(self):
+        body = _svg_size_body(self.svg)[2]
+        return ['<g transform="translate(%.1f,%.1f)">%s</g>'
+                % (self.x() - self.crop[0], self.y() - self.crop[1], body)]
+
+
+class TextItem(QGraphicsItem):
+    """Free text (with _ subscripts and ^ superscripts); pos = centre of baseline.
+    Its size is the label size of the journal style."""
+
+    @property
+    def SIZE(self):
+        return style_font()
+
+    def __init__(self, canvas, model):
+        super().__init__()
+        self.canvas, self.m = canvas, model
+        self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
+                      | QGraphicsItem.ItemSendsGeometryChanges)
+        self.setZValue(2)
+        self.setPos(*model["pos"])
+        self.refresh()
+
+    def refresh(self):
+        w = text_width(self.m["text"], self.SIZE)
+        self.prepareGeometryChange()
+        self.box = QRectF(-w / 2.0 - 2.0, -self.SIZE * 1.05, w + 4.0, self.SIZE * 1.55)
+        b = self.box
+        self.renderer = QSvgRenderer(QByteArray(wrap_svg(
+            [text_svg(self.m["text"], 0, 0, self.SIZE)],
+            (b.x(), b.y(), b.width(), b.height())).encode()))
+        self.update()
+
+    def boundingRect(self):
+        return self.box
+
+    def paint(self, painter, option, widget=None):
+        self.renderer.render(painter, self.box)
+        if self.isSelected():
+            painter.setPen(QPen(_BLUE, 0, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.box)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemPositionChange:
+            value = self.canvas.locked(self, value)
+        elif change == QGraphicsItem.ItemPositionHasChanged:
+            self.m["pos"] = [_r1(self.x()), _r1(self.y())]
+        return super().itemChange(change, value)
+
+    def svg_elements(self):
+        return [text_svg(self.m["text"], self.x(), self.y(), self.SIZE)]
+
+
+class ArrowItem(QGraphicsItem):
+    """An arrow drawn on the canvas. Each end is either a free point or
+    attached to a molecule ({"key", "off"}) and then follows it; straight
+    arrows stop at the edge of the molecules they connect. Lives in scene
+    coordinates (the item itself stays at 0,0)."""
+
+    def __init__(self, canvas, model):
+        super().__init__()
+        self.canvas, self.m = canvas, model
+        self.setFlags(QGraphicsItem.ItemIsSelectable)
+        self.setZValue(1)
+        self.p0 = self.p1 = self.c = (0.0, 0.0)
+        self.els, self.box, self._shape, self._drag = [], QRectF(), QPainterPath(), None
+        self.renderer = None
+        self.refresh()
+
+    def refresh(self):
+        m, cv = self.m, self.canvas
+        pa, ra = cv.endpoint(m["a"])
+        pb, rb = cv.endpoint(m["b"])
+        curved = m["kind"] in CURVED
+        if not curved:  # stop at the edges of the connected molecules
+            qa, qb = pa, pb
+            if ra is not None and not ra.contains(QPointF(*qb)):
+                pa = exit_point(qa, qb, ra)
+            if rb is not None and not rb.contains(QPointF(*qa)):
+                pb = exit_point(qb, qa, rb)
+        self.p0, self.p1 = pa, pb
+        ctrl = m.get("ctrl", (0.5, -0.4))
+        self.c = curve_ctrl(pa, pb, ctrl) if curved else None
+        labs, lboxes = arrow_labels(m["kind"], pa, pb, cv.entries(m.get("above", [])),
+                                    cv.entries(m.get("below", [])), style_font())
+        self.els = arrow_elements(m["kind"], pa, pb, ctrl) + labs
+        path = QPainterPath(QPointF(*pa))
+        if curved:
+            path.quadTo(QPointF(*self.c), QPointF(*pb))
+        else:
+            path.lineTo(QPointF(*pb))
+        stroker = QPainterPathStroker()
+        stroker.setWidth(10.0)
+        shape = stroker.createStroke(path)
+        box = path.boundingRect().adjusted(-8, -8, 8, 8)
+        for b in lboxes:
+            r = QRectF(b[0], b[1], b[2] - b[0], b[3] - b[1])
+            shape.addRect(r)
+            box = box.united(r)
+        self.prepareGeometryChange()
+        self._shape, self.box = shape, box
+        self.renderer = QSvgRenderer(QByteArray(wrap_svg(
+            self.els, (box.x(), box.y(), box.width(), box.height())).encode()))
+        self.update()
+
+    def handles(self):
+        h = {"a": self.p0, "b": self.p1}
+        if self.c is not None:
+            h["c"] = self.c
+        return h
+
+    def handle_at(self, pos):
+        for k, q in self.handles().items():
+            if abs(pos.x() - q[0]) <= 5 and abs(pos.y() - q[1]) <= 5:
+                return k
+        return None
+
+    def boundingRect(self):
+        return self.box.adjusted(-6, -6, 6, 6).united(
+            QRectF(*(self.c or self.p0), 0, 0).adjusted(-6, -6, 6, 6))
+
+    def shape(self):
+        if not self.isSelected():
+            return self._shape
+        s = QPainterPath(self._shape)
+        for q in self.handles().values():
+            s.addRect(QRectF(q[0] - 5, q[1] - 5, 10, 10))
+        return s
+
+    def paint(self, painter, option, widget=None):
+        if self.renderer is not None:
+            self.renderer.render(painter, self.box)
+        if self.isSelected():
+            painter.setPen(QPen(_BLUE, 0, Qt.DashLine))
+            if self.c is not None:
+                painter.drawLine(QPointF(*self.p0), QPointF(*self.c))
+                painter.drawLine(QPointF(*self.c), QPointF(*self.p1))
+            painter.setPen(QPen(_BLUE, 0))
+            painter.setBrush(QColor(255, 255, 255))
+            for q in self.handles().values():
+                painter.drawRect(QRectF(q[0] - 3, q[1] - 3, 6, 6))
+
+    def svg_elements(self):
+        return self.els
+
+    # drag an end, the bend, or the whole arrow (its free ends)
+    def mousePressEvent(self, ev):
+        h = self.handle_at(ev.pos()) if self.isSelected() else None
+        super().mousePressEvent(ev)
+        ev.accept()
+        self._drag, self._press = (h or "move"), ev.scenePos()
+        self._orig = json.loads(json.dumps({"a": self.m["a"], "b": self.m["b"]}))
+
+    def mouseMoveEvent(self, ev):
+        p = ev.scenePos()
+        if self._drag in ("a", "b"):
+            other = self.p1 if self._drag == "a" else self.p0
+            q = snap_mods(other, (p.x(), p.y()), ev.modifiers())
+            self.m[self._drag] = {"pos": [_r1(q[0]), _r1(q[1])]}
+        elif self._drag == "c":
+            self.m["ctrl"] = ctrl_from_point(self.p0, self.p1, (p.x(), p.y()))
+        elif self._drag == "move":  # free ends follow the mouse; Ctrl: along one axis
+            if ev.modifiers() & Qt.ControlModifier:
+                p = axis_lock(self._press, p)
+            for k in ("a", "b"):
+                self.m[k] = json.loads(json.dumps(self._orig[k]))
+            self.canvas.shift_arrow(self.m, p.x() - self._press.x(), p.y() - self._press.y())
+        self.refresh()
+
+    def mouseReleaseEvent(self, ev):
+        if self._drag in ("a", "b"):
+            other = self.m["b" if self._drag == "a" else "a"]
+            self.m[self._drag] = self.canvas.attach(
+                QPointF(*self.m[self._drag]["pos"]), other, self.m["kind"])
+            self.refresh()
+        self._drag = None
+        super().mouseReleaseEvent(ev)
+
+
+class CanvasView(QGraphicsView):
+    """The drawing canvas: molecules and schemes from the editor as movable
+    items, plus arrows and text drawn with the toolbar tools. Everything the
+    user adds or moves lives in self.state (saved in the .smi file)."""
+    GAP = 6.0  # between molecules placed automatically
+
+    def __init__(self, entry_fn=None, message=None):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing
+                            | QPainter.SmoothPixmapTransform)
+        self.setBackgroundBrush(QColor("white"))
+        self.setDragMode(QGraphicsView.RubberBandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.entry_fn, self.message = entry_fn, (message or (lambda t: None))
+        self.on_tool = None  # callback when the tool changes from here (Esc)
+        self.on_edit = None  # callback: put the cursor in the property bar ("arrow", ...)
+        self.on_atoms = None  # callback: the atom selection changed
+        self.pending_before = None  # undo state from before a text was added
+        self.state = {"pos": {}, "arrows": [], "texts": [], "edits": {}}
+        self.svgs, self.mols, self.arrows, self.texts = {}, {}, [], []
+        self.molobjs, self.cip = {}, False
+        self.atom_sel = (None, set())  # (molecule key, atom indices) of the atom tool
+        self._rot = self._band = None
+        self._origins, self._mods = {}, Qt.NoModifier
+        self.tool, self.undo_stack, self.redo_stack = "select", [], []
+        self._entries, self._new, self._before, self._building = {}, None, None, False
+        self._home = True  # next rebuild scrolls to the top-left of the drawing
+
+    # ---- state
+    def snapshot(self):
+        return json.dumps(self.state, sort_keys=True)
+
+    def push_undo(self, before):
+        if before is not None and before != self.snapshot():
+            self.undo_stack = (self.undo_stack + [before])[-100:]
+            self.redo_stack = []
+
+    def _restore(self, src, dst):
+        if src:
+            dst.append(self.snapshot())
+            self.state = json.loads(src.pop())
+            self.state.setdefault("edits", {})
+            self.rebuild()
+
+    def undo(self):
+        self._restore(self.undo_stack, self.redo_stack)
+
+    def redo(self):
+        self._restore(self.redo_stack, self.undo_stack)
+
+    def load_state(self, state):
+        self.state = {"pos": {}, "arrows": [], "texts": [], "edits": {}}
+        self.state.update(state or {})
+        self.undo_stack, self.redo_stack, self._home = [], [], True
+
+    def entries(self, texts):
+        """Arrow-label strings -> entries, '@SMILES' drawn as a structure."""
+        out = []
+        for t in texts:
+            if t.startswith("@") and self.entry_fn is not None:
+                if t not in self._entries:
+                    try:
+                        self._entries[t] = self.entry_fn(t)
+                    except Exception:  # noqa: BLE001
+                        self._entries[t] = t
+                out.append(self._entries[t])
+            else:
+                out.append(t)
+        return out
+
+    # ---- building the scene
+    def set_items(self, items):
+        """[(key, svg, mol or None)] of the current render; keeps positions
+        and edits by key. mol: the molecule with its 2D layout (None: a scheme)."""
+        self.svgs = {k: svg for k, svg, _ in items}
+        self.molobjs = {k: mol for k, _, mol in items}
+        self._entries = {}
+        self.rebuild()
+
+    def rebuild(self):
+        keep = None if self._home else self.mapToScene(self.viewport().rect().center())
+        self._building = True
+        self.scene().clear()
+        self.mols, self.arrows, self.texts = {}, [], []
+        new = []
+        if self.atom_sel[0] not in self.svgs:
+            self.atom_sel = (None, set())
+        for key, svg in self.svgs.items():
+            it = MolItem(self, key, svg, self.molobjs.get(key))
+            self.scene().addItem(it)
+            self.mols[key] = it
+            if key in self.state["pos"]:
+                it.setPos(*self.state["pos"][key])
+            else:
+                new.append(it)
+        self._place(new)
+        for m in self.state["arrows"]:
+            for k in ("a", "b"):  # molecule gone (renamed, deleted): keep the end where it was
+                if "key" in m[k] and m[k]["key"] not in self.mols:
+                    m[k] = {"pos": m[k].get("last", [0.0, 0.0])}
+            it = ArrowItem(self, m)
+            self.scene().addItem(it)
+            self.arrows.append(it)
+        for m in self.state["texts"]:
+            it = TextItem(self, m)
+            self.scene().addItem(it)
+            self.texts.append(it)
+        self._building = False
+        r = self.scene().itemsBoundingRect()
+        self.scene().setSceneRect(r.adjusted(-400, -300, 1200, 900))
+        if keep is not None:  # re-render: the view stays where it was
+            self.centerOn(keep)
+        else:
+            self._go_home()
+
+    def _go_home(self):
+        """Scroll to the top-left corner of the drawing (new document)."""
+        r = self.scene().itemsBoundingRect()
+        z = max(self.transform().m11(), 0.1)
+        self.centerOn(r.x() - 20 + self.viewport().width() / z / 2.0,
+                      r.y() - 20 + self.viewport().height() / z / 2.0)
+        self._home = not self.isVisible()  # sizes are only real once shown
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._home:
+            QTimer.singleShot(0, self._go_home)
+
+    def _place(self, items, width=None):
+        """Flow newly added molecules left to right below everything else,
+        rows centred vertically, GAP apart."""
+        if not items:
+            return
+        placed = [it.sceneBoundingRect() for it in self.mols.values() if it not in items]
+        y = max(r.bottom() for r in placed) + 20.0 if placed else 0.0
+        width = width or max(500.0, self.viewport().width() / max(self.transform().m11(), 0.1) - 40)
+        row, x = [], 0.0
+
+        def flush(y):
+            hmax = max(it.crop[3] for it, _ in row)
+            for it, xx in row:
+                it.setPos(xx, y + (hmax - it.crop[3]) / 2.0)
+                self.state["pos"][it.key] = [_r1(it.x()), _r1(it.y())]
+            return y + hmax + 20.0
+
+        for it in items:
+            w = it.crop[2]
+            if row and x + w > width:
+                y, row, x = flush(y), [], 0.0
+            row.append((it, x))
+            x += w + self.GAP
+        flush(y)
+
+    def rearrange(self):
+        before = self.snapshot()
+        self.state["pos"] = {}
+        self.rebuild()
+        self.push_undo(before)
+
+    # ---- geometry used by the items
+    def endpoint(self, ep):
+        """Scene point of an arrow end, and the rect of its molecule (or None)."""
+        it = self.mols.get(ep.get("key"))
+        if it is not None:
+            p = (it.x() + ep["off"][0], it.y() + ep["off"][1])
+            ep["last"] = [_r1(p[0]), _r1(p[1])]
+            return p, it.sceneBoundingRect().adjusted(-3, -3, 3, 3)
+        return tuple(ep.get("pos") or ep.get("last") or (0.0, 0.0)), None
+
+    def mol_at(self, pos):
+        return next((it for it in self.scene().items(pos) if isinstance(it, MolItem)), None)
+
+    def attach(self, pos, other, kind):
+        """End of an arrow released at pos: attached to the molecule there
+        (a straight arrow not to the molecule its other end is on)."""
+        it = self.mol_at(pos)
+        if it is not None and (kind in CURVED or (other or {}).get("key") != it.key):
+            return {"key": it.key, "off": [_r1(pos.x() - it.x()), _r1(pos.y() - it.y())]}
+        return {"pos": [_r1(pos.x()), _r1(pos.y())]}
+
+    def mol_moved(self, item):
+        if self._building:
+            return
+        self.state["pos"][item.key] = [_r1(item.x()), _r1(item.y())]
+        for a in self.arrows:
+            if item.key in (a.m["a"].get("key"), a.m["b"].get("key")):
+                a.refresh()
+
+    def make_room(self, a, length=50.0):
+        """An arrow between two molecules that (almost) touch has no room:
+        move its target, and everything beyond it in that row or column,
+        away from the source until the arrow is `length` long."""
+        dx, dy = a.p1[0] - a.p0[0], a.p1[1] - a.p0[1]
+        have = math.hypot(dx, dy)
+        src, dst = self.mols[a.m["a"]["key"]], self.mols[a.m["b"]["key"]]
+        sr, dr = src.sceneBoundingRect(), dst.sceneBoundingRect()
+        horiz = abs(dr.center().x() - sr.center().x()) >= abs(dr.center().y() - sr.center().y())
+        sign = 1.0 if (dr.center().x() > sr.center().x() if horiz
+                       else dr.center().y() > sr.center().y()) else -1.0
+        need = length - have if (dx * sign >= 0 if horiz else dy * sign >= 0) else length + have
+        if have >= length * 0.6 and need <= length:
+            return
+        if horiz:  # everything at least as far out as the target, in its band
+            lo, hi = dr.top(), dr.bottom()
+            far = (lambda r: r.left() >= dr.left() - 1) if sign > 0 else (lambda r: r.right() <= dr.right() + 1)
+            band = lambda r: r.bottom() > lo and r.top() < hi
+        else:
+            lo, hi = dr.left(), dr.right()
+            far = (lambda r: r.top() >= dr.top() - 1) if sign > 0 else (lambda r: r.bottom() <= dr.bottom() + 1)
+            band = lambda r: r.right() > lo and r.left() < hi
+        for it in list(self.mols.values()) + self.texts:
+            r = it.sceneBoundingRect()
+            if it is dst or (it is not src and far(r) and band(r)):
+                it.moveBy(need * sign if horiz else 0.0, 0.0 if horiz else need * sign)
+        a.refresh()
+
+    # ---- structure edits (molecules only; kept in state["edits"][key])
+    def edit_for(self, item):
+        """The edits of a molecule item, or None. Edits made for another
+        SMILES (the line was changed in the editor) are dropped."""
+        e = self.state["edits"].get(item.key)
+        if e is not None and e.get("smi") != item.can:
+            del self.state["edits"][item.key]
+            return None
+        return e
+
+    def edit(self, item):
+        e = self.edit_for(item)
+        if e is None:
+            e = self.state["edits"][item.key] = {"smi": item.can}
+        return e
+
+    def coords(self, item):
+        """Current 2D (RDKit) coordinates of a molecule item's atoms."""
+        e = self.edit_for(item)
+        n = item.mol.GetNumAtoms()
+        if e and e.get("coords") and len(e["coords"]) == n:
+            return [tuple(p) for p in e["coords"]]
+        if not item.mol.GetNumConformers():
+            return [(0.0, 0.0)] * n
+        conf = item.mol.GetConformer()
+        return [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(n)]
+
+    def redraw_anchored(self, item, point=None):
+        """Redraw a molecule item so that `point` (molecule coordinates; by
+        default the centre of its atoms) stays where it is on the canvas, and
+        the arrows attached to it keep their place relative to it."""
+        if point is None:
+            xy = self.coords(item)
+            point = (sum(p[0] for p in xy) / len(xy), sum(p[1] for p in xy) / len(xy))
+        before = item.mapToScene(item.to_local(*point)) if item.map else item.pos()
+        old = item.sceneBoundingRect()
+        item.redraw()
+        if item.map:
+            item.setPos(before - item.to_local(*point))
+        new = item.sceneBoundingRect()
+        for a in self.arrows:  # keep attached ends at the same place relative to the box
+            for k in ("a", "b"):
+                ep = a.m[k]
+                if ep.get("key") == item.key:
+                    fx = ep["off"][0] / max(old.width(), 1.0)
+                    fy = ep["off"][1] / max(old.height(), 1.0)
+                    ep["off"] = [_r1(min(max(fx, 0.0), 1.0) * new.width()),
+                                 _r1(min(max(fy, 0.0), 1.0) * new.height())]
+        self.mol_moved(item)
+
+    def _targets(self, need_mol=True):
+        """What a structure command acts on: [(item, atom set)], the atom
+        selection if there is one, else the selected molecules (all atoms)."""
+        key, sel = self.atom_sel
+        if key in self.mols and sel:
+            return [(self.mols[key], set(sel), True)]
+        out = []
+        for it in self.scene().selectedItems():
+            if isinstance(it, MolItem):
+                if it.mol is None:
+                    self.message("Schemes are fixed pictures: rotate their species with "
+                                 "(degrees) in the editor, or draw them as molecules here")
+                    continue
+                out.append((it, set(range(it.mol.GetNumAtoms())), False))
+        if not out:
+            self.message("Select molecules (Select tool) or atoms (Atom tool) first")
+        return out
+
+    def _pivot(self, item, sel):
+        """(pivot atom, its neighbour in sel or None) when the selected atoms
+        hang on one atom of the rest of the molecule (one bond, or several
+        bonds to the same atom, as the two O of a COOH): the selection turns
+        about that atom. Otherwise (None, None)."""
+        cross = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in item.mol.GetBonds()
+                 if (b.GetBeginAtomIdx() in sel) != (b.GetEndAtomIdx() in sel)]
+        outside = {j if i in sel else i for i, j in cross}
+        if len(outside) != 1:
+            return None, None
+        if len(cross) == 1:
+            i, j = cross[0]
+            return (j, i) if i in sel else (i, j)
+        return outside.pop(), None
+
+    def _centre(self, item, sel):
+        xy = self.coords(item)
+        p, _ = self._pivot(item, sel)
+        if p is not None:
+            return xy[p], p
+        return (sum(xy[i][0] for i in sel) / len(sel), sum(xy[i][1] for i in sel) / len(sel)), None
+
+    def set_coords(self, item, xy, point, check=True):
+        """Store new coordinates for a molecule and redraw it. check: refuse
+        (False) if the new drawing would show a double bond as the wrong E/Z."""
+        if check:
+            m = Chem.Mol(item.mol)
+            conf = m.GetConformer()
+            for i, (x, y) in enumerate(xy):
+                conf.SetAtomPosition(i, Point3D(x, y, 0.0))
+            if not drawing_ok(item.mol, m):
+                self.message("Not done: that would draw a double bond with the wrong E/Z geometry")
+                return False
+        self.edit(item)["coords"] = [[round(x, 4), round(y, 4)] for x, y in xy]
+        self.redraw_anchored(item, point)
+        return True
+
+    @staticmethod
+    def _rotated(xy, sel, centre, deg):
+        t = math.radians(deg)
+        c, s_ = math.cos(t), math.sin(t)
+        out = list(xy)
+        for i in sel:
+            x, y = xy[i][0] - centre[0], xy[i][1] - centre[1]
+            out[i] = (centre[0] + c * x - s_ * y, centre[1] + s_ * x + c * y)
+        return out
+
+    def rotate_by(self, deg):
+        """Rotate the target atoms (a substituent about the atom it hangs on)
+        or molecules counterclockwise by deg."""
+        before = self.snapshot()
+        for item, sel, _ in self._targets():
+            centre, _ = self._centre(item, sel)
+            self.set_coords(item, self._rotated(self.coords(item), sel, centre, deg), centre)
+        self.push_undo(before)
+
+    def rotate_prompt(self):
+        """Put the cursor in the angle field of the property bar."""
+        if self._targets() and self.on_edit:
+            self.on_edit("angle")
+
+    def flip(self, axis):
+        """Mirror the target. A substituent (one bond to the rest) is mirrored
+        across that bond; otherwise across a vertical (axis 'h': left-right)
+        or horizontal (axis 'v': up-down) line through its centre."""
+        before = self.snapshot()
+        for item, sel, _ in self._targets():
+            xy = list(self.coords(item))
+            p, q = self._pivot(item, sel)
+            if p is not None:  # mirror across the line from the pivot to the group
+                (px, py) = xy[p]
+                qx, qy = xy[q] if q is not None else (sum(xy[i][0] for i in sel) / len(sel),
+                                                      sum(xy[i][1] for i in sel) / len(sel))
+                L = math.hypot(qx - px, qy - py) or 1.0
+                ux, uy = (qx - px) / L, (qy - py) / L
+                for i in sel:
+                    vx, vy = xy[i][0] - px, xy[i][1] - py
+                    d = vx * ux + vy * uy
+                    xy[i] = (px + 2 * d * ux - vx, py + 2 * d * uy - vy)
+                point = xy[p]
+            else:
+                cx = sum(xy[i][0] for i in sel) / len(sel)
+                cy = sum(xy[i][1] for i in sel) / len(sel)
+                for i in sel:
+                    xy[i] = (2 * cx - xy[i][0], xy[i][1]) if axis == "h" else (xy[i][0], 2 * cy - xy[i][1])
+                point = (cx, cy)
+            self.set_coords(item, xy, point)
+        self.push_undo(before)
+
+    def toggle_atoms(self, kind):
+        """Switch lone pairs ('lp'), drawn H ('hs') or carbon labels ('cl') on
+        or off for the target atoms. With whole molecules as the target:
+        all atoms with lone pairs / with H / all carbons."""
+        before = self.snapshot()
+        for item, sel, explicit in self._targets():
+            atoms = [item.mol.GetAtomWithIdx(i) for i in sel]
+            if kind == "lp":
+                want = {a.GetIdx() for a in atoms if lone_pair_count(a)
+                        and (explicit or a.GetAtomicNum() != 6)}
+            elif kind == "hs":
+                want = {a.GetIdx() for a in atoms if a.GetTotalNumHs()}
+            else:
+                want = {a.GetIdx() for a in atoms if a.GetAtomicNum() == 6}
+            if not want:
+                continue
+            e = self.edit(item)
+            have = set(e.get(kind, []))
+            e[kind] = sorted(have - want if want <= have else have | want)
+            self.redraw_anchored(item)
+        self.push_undo(before)
+
+    def cleanup(self):
+        """Tidy a structure that rotations made ugly. Selected atoms: lay out
+        just those again, the rest stays where it is. Whole molecules: a fresh
+        layout, turned (or mirrored) to sit as the old drawing did."""
+        before = self.snapshot()
+        for item, sel, explicit in self._targets():
+            xy = self.coords(item)
+            n = len(xy)
+            lens = sorted(math.dist(xy[b.GetBeginAtomIdx()], xy[b.GetEndAtomIdx()])
+                          for b in item.mol.GetBonds())
+            L = lens[len(lens) // 2] if lens and lens[len(lens) // 2] > 1e-6 else 1.0
+            m = Chem.Mol(item.mol)
+            m.RemoveAllConformers()
+            new = None
+            if explicit and 0 < len(sel) < n:  # unit bond length, as CoordGen
+                fixed = {i: Point2D(x / L, y / L) for i, (x, y) in enumerate(xy) if i not in sel}
+                try:
+                    rdDepictor.Compute2DCoords(m, coordMap=fixed)
+                    conf = m.GetConformer()
+                    new = [(conf.GetAtomPosition(i).x * L, conf.GetAtomPosition(i).y * L)
+                           for i in range(n)]
+                    for i in fixed:  # exactly where they were
+                        new[i] = xy[i]
+                except Exception:  # noqa: BLE001
+                    self.message("Could not clean up only the selected atoms; "
+                                 "cleaning up the whole molecule")
+            if new is None:
+                if len(Chem.GetMolFrags(m)) > 1:
+                    layout_fragments(m)
+                else:
+                    rdDepictor.Compute2DCoords(m)
+                conf = m.GetConformer()
+                fresh = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(n)]
+                fl = sorted(math.dist(fresh[b.GetBeginAtomIdx()], fresh[b.GetEndAtomIdx()])
+                            for b in m.GetBonds())
+                k = L / fl[len(fl) // 2] if fl and fl[len(fl) // 2] > 1e-6 else 1.0
+                new = fit_2d([(x * k, y * k) for x, y in fresh], xy) if n > 1 else xy
+            centre = (sum(p[0] for p in xy) / n, sum(p[1] for p in xy) / n)
+            if not self.set_coords(item, new, centre):
+                continue
+        self.push_undo(before)
+
+    def reset_structure(self):
+        before = self.snapshot()
+        for item, _, _ in self._targets():
+            if item.key in self.state["edits"]:
+                del self.state["edits"][item.key]
+                self.redraw_anchored(item)
+        self.push_undo(before)
+
+    def shift_arrow(self, m, dx, dy):
+        for k in ("a", "b"):
+            if "pos" in m[k]:
+                m[k]["pos"] = [_r1(m[k]["pos"][0] + dx), _r1(m[k]["pos"][1] + dy)]
+
+    # ---- tools
+    def set_tool(self, tool):
+        if tool != "atoms" and self.atom_sel[1]:
+            self.set_atom_sel(None, set())
+        self.tool = tool
+        self.setDragMode(QGraphicsView.RubberBandDrag if tool == "select"
+                         else QGraphicsView.NoDrag)
+        self.viewport().setCursor(Qt.ArrowCursor if tool == "select"
+                                  else Qt.IBeamCursor if tool == "text" else Qt.CrossCursor)
+
+    # ---- atom tool
+    def atom_at(self, sp, radius=7.0):
+        """(molecule item, atom index) nearest to scene point sp, or None."""
+        best = None
+        area = QRectF(sp.x() - radius, sp.y() - radius, 2 * radius, 2 * radius)
+        for it in self.scene().items(area):
+            if isinstance(it, MolItem) and it.mol is not None:
+                lp = it.mapFromScene(sp)
+                for i, (x, y) in enumerate(it.atoms):
+                    d = math.hypot(x - lp.x(), y - lp.y())
+                    if d <= radius and (best is None or d < best[2]):
+                        best = (it, i, d)
+        return best[:2] if best else None
+
+    def set_atom_sel(self, key, sel):
+        old = self.atom_sel[0]
+        self.atom_sel = (key if sel else None, set(sel))
+        for k in {old, key}:
+            if k in self.mols:
+                self.mols[k].update()
+        if self.on_atoms:
+            self.on_atoms()
+
+    def _atoms_press(self, ev, sp):
+        shift = bool(ev.modifiers() & Qt.ShiftModifier)
+        hit = self.atom_at(sp)
+        key, sel = self.atom_sel
+        if hit and hit[0].key == key and hit[1] in sel and not shift:  # turn the selection
+            it = hit[0]
+            centre, _ = self._centre(it, sel)
+            cs = it.mapToScene(it.to_local(*centre))
+            self._rot = {"item": it, "sel": set(sel), "xy": self.coords(it), "centre": centre,
+                         "grab": hit[1],
+                         "cs": cs, "a0": math.atan2(sp.y() - cs.y(), sp.x() - cs.x()),
+                         "before": self.snapshot(), "deg": 0.0}
+            return
+        rect = QGraphicsRectItem(QRectF(sp, sp))
+        rect.setPen(QPen(_BLUE, 0, Qt.DashLine))
+        rect.setZValue(10)
+        self.scene().addItem(rect)
+        self._band = {"start": sp, "shift": shift, "hit": hit, "rect": rect}
+
+    def _atoms_move(self, ev, sp):
+        if self._rot is not None:
+            r = self._rot
+            a = math.atan2(sp.y() - r["cs"].y(), sp.x() - r["cs"].x())
+            deg = -math.degrees(a - r["a0"])  # the scene's y points down
+            deg = (deg + 180.0) % 360.0 - 180.0
+            g, c = r["xy"][r["grab"]], r["centre"]
+            if ev.modifiers() & Qt.ControlModifier and math.dist(g, c) > 1e-6:
+                # the dragged atom straight right, up, left or below the pivot
+                t0 = math.degrees(math.atan2(g[1] - c[1], g[0] - c[0]))
+                deg = round((t0 + deg) / 90.0) * 90.0 - t0
+            elif ev.modifiers() & Qt.ShiftModifier:
+                deg = round(deg / 15.0) * 15.0
+            if abs(deg - r["deg"]) > 0.2:
+                r["deg"] = deg
+                self.set_coords(r["item"], self._rotated(r["xy"], r["sel"], r["centre"], deg),
+                                r["centre"], check=False)
+                self.message("Rotating by %.0f degrees (Shift: 15 degree steps, "
+                             "Ctrl: horizontal/vertical)" % deg)
+        elif self._band is not None:
+            self._band["rect"].setRect(QRectF(self._band["start"], sp).normalized())
+
+    def _atoms_release(self, ev, sp):
+        if self._rot is not None:
+            r, self._rot = self._rot, None
+            if r["deg"]:
+                xy = self._rotated(r["xy"], r["sel"], r["centre"], r["deg"])
+                if self.set_coords(r["item"], xy, r["centre"], check=True):
+                    self.push_undo(r["before"])
+                else:  # would misdraw E/Z: put it back as it was
+                    self.state = json.loads(r["before"])
+                    self.rebuild()
+            return
+        if self._band is None:
+            return
+        b, self._band = self._band, None
+        self.scene().removeItem(b["rect"])
+        rect = QRectF(b["start"], sp).normalized()
+        key, sel = self.atom_sel
+        if rect.width() < 4 and rect.height() < 4:  # a click
+            if b["hit"]:
+                it, i = b["hit"]
+                self.set_atom_sel(it.key, (set(sel) ^ {i}) if b["shift"] and key == it.key else {i})
+            elif not b["shift"]:
+                self.set_atom_sel(None, set())
+            return
+        found = {}
+        for it in self.mols.values():
+            if it.mol is not None:
+                inside = {i for i, (x, y) in enumerate(it.atoms)
+                          if rect.contains(it.mapToScene(QPointF(x, y)))}
+                if inside:
+                    found[it.key] = inside
+        if not found:
+            if not b["shift"]:
+                self.set_atom_sel(None, set())
+            return
+        k = max(found, key=lambda kk: len(found[kk]))  # atoms of one molecule only
+        self.set_atom_sel(k, found[k] | (set(sel) if b["shift"] and key == k else set()))
+
+    def _top(self, pos, cls):
+        return next((it for it in self.scene().items(pos) if isinstance(it, cls)), None)
+
+    def mousePressEvent(self, ev):
+        sp = self.mapToScene(ev.position().toPoint())
+        if ev.button() == Qt.LeftButton and self.tool == "atoms":
+            self._atoms_press(ev, sp)
+            return
+        if ev.button() == Qt.LeftButton and self.tool not in ("select", "text"):
+            self._before = self.snapshot()
+            m = {"kind": self.tool, "a": self.attach(sp, None, self.tool),
+                 "b": {"pos": [_r1(sp.x()), _r1(sp.y())]}, "above": [], "below": []}
+            if self.tool in CURVED:
+                m["ctrl"] = [0.5, -0.4]
+            self._new = ArrowItem(self, m)
+            self._start = (sp.x(), sp.y())
+            self.scene().addItem(self._new)
+            return
+        if ev.button() == Qt.LeftButton and self.tool == "text":
+            it = self._top(sp, TextItem)
+            self.edit_text(it) if it else self.add_text(sp)
+            return
+        self._before = self.snapshot()
+        super().mousePressEvent(ev)
+        under = self.itemAt(ev.position().toPoint())  # Ctrl+press selects only on release
+        self._origins = {it: it.pos() for it in self.scene().selectedItems() + [under]
+                         if it is not None and it.flags() & QGraphicsItem.ItemIsMovable}
+
+    def locked(self, item, value):
+        """Position of an item being dragged: on one axis while Ctrl is held."""
+        o = self._origins.get(item)
+        if o is None or not ((self._mods | QApplication.keyboardModifiers()) & Qt.ControlModifier):
+            return value
+        return axis_lock(o, value)
+
+    def mouseMoveEvent(self, ev):
+        self._mods = ev.modifiers()  # for locked(), during Qt's own item dragging
+        if self.tool == "atoms" and (self._rot is not None or self._band is not None):
+            self._atoms_move(ev, self.mapToScene(ev.position().toPoint()))
+            return
+        if self._new is not None:
+            sp = self.mapToScene(ev.position().toPoint())
+            q = snap_mods(self._start, (sp.x(), sp.y()), ev.modifiers())
+            self._new.m["b"] = {"pos": [_r1(q[0]), _r1(q[1])]}
+            self._new.refresh()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self.tool == "atoms" and (self._rot is not None or self._band is not None):
+            self._atoms_release(ev, self.mapToScene(ev.position().toPoint()))
+            return
+        if self._new is not None:
+            a, self._new = self._new, None
+            end = a.m["b"]["pos"]
+            if math.hypot(end[0] - self._start[0], end[1] - self._start[1]) < 6:
+                self.scene().removeItem(a)  # a click, not a drag
+                return
+            a.m["b"] = self.attach(QPointF(*end), a.m["a"], a.m["kind"])
+            a.refresh()
+            if a.m["kind"] not in CURVED and "key" in a.m["a"] and "key" in a.m["b"]:
+                self.make_room(a)
+            self.state["arrows"].append(a.m)
+            self.arrows.append(a)
+            self.push_undo(self._before)
+            return
+        super().mouseReleaseEvent(ev)
+        self._origins = {}
+        self.push_undo(self._before)
+        self._before = None
+
+    def mouseDoubleClickEvent(self, ev):
+        sp = self.mapToScene(ev.position().toPoint())
+        a, t = self._top(sp, ArrowItem), self._top(sp, TextItem)
+        if self.tool == "atoms":  # the whole molecule
+            hit = self.atom_at(sp)
+            if hit:
+                self.set_atom_sel(hit[0].key, set(range(hit[0].mol.GetNumAtoms())))
+            return
+        if self.tool == "select" and t is not None:
+            self.edit_text(t)
+        elif self.tool == "select" and a is not None:
+            self.edit_arrow(a)
+        else:
+            super().mouseDoubleClickEvent(ev)
+
+    def wheelEvent(self, ev):
+        if ev.modifiers() & Qt.ControlModifier:
+            f = 1.15 ** (ev.angleDelta().y() / 120.0)
+            self.scale(f, f)
+        else:
+            super().wheelEvent(ev)
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        if k in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_selected()
+        elif k == Qt.Key_Escape:
+            self.scene().clearSelection()
+            self.set_tool("select")
+            if self.on_tool:
+                self.on_tool("select")
+        elif self.tool == "atoms" and k in (Qt.Key_Left, Qt.Key_Right):
+            step = 1.0 if ev.modifiers() & Qt.ShiftModifier else 15.0
+            self.rotate_by(step if k == Qt.Key_Left else -step)
+        elif k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+            step = 10.0 if ev.modifiers() & Qt.ShiftModifier else 1.0
+            d = {Qt.Key_Left: (-step, 0), Qt.Key_Right: (step, 0),
+                 Qt.Key_Up: (0, -step), Qt.Key_Down: (0, step)}[k]
+            self.nudge(*d)
+        else:
+            super().keyPressEvent(ev)
+
+    # ---- editing
+    def nudge(self, dx, dy):
+        before = self.snapshot()
+        for it in self.scene().selectedItems():
+            if isinstance(it, ArrowItem):
+                self.shift_arrow(it.m, dx, dy)
+                it.refresh()
+            else:
+                it.moveBy(dx, dy)
+        self.push_undo(before)
+
+    def delete_selected(self):
+        before, mols = self.snapshot(), 0
+        for it in self.scene().selectedItems():
+            if isinstance(it, ArrowItem):
+                self.state["arrows"].remove(it.m)
+                self.arrows.remove(it)
+            elif isinstance(it, TextItem):
+                self.state["texts"].remove(it.m)
+                self.texts.remove(it)
+            else:
+                mols += 1
+                continue
+            self.scene().removeItem(it)
+        if mols:
+            self.message("Molecules come from the editor: delete their line there")
+        self.push_undo(before)
+
+    def align(self, axis):
+        """Line up the selected molecules/texts on their mean centre:
+        axis 'h' = same height (a row), 'v' = same x (a column)."""
+        its = [it for it in self.scene().selectedItems() if not isinstance(it, ArrowItem)]
+        if len(its) < 2:
+            self.message("Select two or more molecules to align")
+            return
+        before = self.snapshot()
+        cs = [it.sceneBoundingRect().center() for it in its]
+        if axis == "h":
+            y = sum(c.y() for c in cs) / len(cs)
+            for it, c in zip(its, cs):
+                it.moveBy(0, y - c.y())
+        else:
+            x = sum(c.x() for c in cs) / len(cs)
+            for it, c in zip(its, cs):
+                it.moveBy(x - c.x(), 0)
+        self.push_undo(before)
+
+    def _only(self, it):
+        self.scene().clearSelection()
+        it.setSelected(True)
+
+    def edit_arrow(self, a):
+        """Select the arrow and put the cursor in its conditions (property bar)."""
+        self._only(a)
+        if self.on_edit:
+            self.on_edit("arrow")
+
+    def add_text(self, pos):
+        """A new, empty text at pos, edited in the property bar; it is dropped
+        again if it stays empty."""
+        self.scene().clearSelection()  # finishes the text being edited, if any
+        self.pending_before = self.snapshot()
+        m = {"text": "", "pos": [_r1(pos.x()), _r1(pos.y())]}
+        self.state["texts"].append(m)
+        it = TextItem(self, m)
+        self.scene().addItem(it)
+        self.texts.append(it)
+        self.edit_text(it)
+
+    def edit_text(self, it):
+        self._only(it)
+        if self.on_edit:
+            self.on_edit("text")
+
+    def remove_text(self, it):
+        if it.m in self.state["texts"]:
+            self.state["texts"].remove(it.m)
+        if it in self.texts:
+            self.texts.remove(it)
+        if it.scene() is not None:
+            self.scene().removeItem(it)
+
+    # ---- output
+    def append_text(self, t):
+        """Add t to the one selected canvas text; False if there is none."""
+        sel = [it for it in self.scene().selectedItems() if isinstance(it, TextItem)]
+        if len(sel) != 1:
+            return False
+        before = self.snapshot()
+        sel[0].m["text"] += t
+        sel[0].refresh()
+        self.push_undo(before)
+        return True
+
+    def export_svg(self, selected_only=False):
+        """The canvas (or the selection) as one SVG, or None if empty."""
+        its = list(self.mols.values()) + self.arrows + self.texts
+        if selected_only:
+            its = [it for it in its if it.isSelected()]
+        if not its:
+            return None
+        rect = QRectF()
+        for it in its:
+            rect = rect.united(it.box if isinstance(it, ArrowItem) else it.sceneBoundingRect())
+        rect = rect.adjusted(-4, -4, 4, 4)
+        els = []
+        for it in sorted(its, key=lambda i: i.zValue()):
+            els.extend(it.svg_elements())
+        return wrap_svg(els, (rect.x(), rect.y(), rect.width(), rect.height()), True)
+
+
+def _icon(elements, text=None, size=20):
+    svg = wrap_svg([e.replace('stroke-width="0.9"', 'stroke-width="1.6"') for e in elements]
+                   + ([text_svg(text, 16, 16 + size * 0.36, size)] if text else []), (0, 0, 32, 32))
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    QSvgRenderer(QByteArray(svg.encode())).render(p, QRectF(0, 0, 64, 64))
+    p.end()
+    return QIcon(pm)
+
+
+def _arc_icon(ccw):
+    """Round arrow: counterclockwise (ccw) or clockwise on screen."""
+    cx, cy, r = 16.0, 17.0, 10.0
+    a0, a1 = (math.radians(40), math.radians(-220)) if ccw else (math.radians(140), math.radians(400))
+    pts = [(cx + r * math.cos(a0 + (a1 - a0) * k / 24), cy + r * math.sin(a0 + (a1 - a0) * k / 24))
+           for k in range(25)]
+    t = a1
+    u = (math.sin(t), -math.cos(t)) if ccw else (-math.sin(t), math.cos(t))
+    return _icon(['<polyline points="%s" %s/>' % (" ".join("%.1f,%.1f" % q for q in pts[:-2]), _STROKE),
+                  _head(pts[-1], u, length=8.0, width=4.0)], "15", 9)
+
+
+SYMBOLS = [
+    ("°", "degree, as in 80 °C"), ("°C", "degrees Celsius"), ("±", "plus-minus"),
+    ("×", "times"), ("·", "middle dot (hydrates: CuSO4·5H2O)"), ("→", "arrow"),
+    ("⇌", "equilibrium"), ("Δ", "Delta: heat"), ("‡", "double dagger: transition state"),
+    ("hν", "light"), ("•", "radical dot"), ("⊕", "positive charge"), ("⊖", "negative charge"),
+    ("δ+", "partial positive charge"), ("δ−", "partial negative charge"), ("≈", "approximately"),
+    ("≤", "less or equal"), ("≥", "greater or equal"), ("α", "alpha"), ("β", "beta"),
+    ("γ", "gamma"), ("δ", "delta"), ("ε", "epsilon"), ("λ", "lambda"), ("μ", "mu"),
+    ("ν", "nu"), ("π", "pi"), ("σ", "sigma"), ("Å", "Angstrom"), ("‰", "per mille"),
+]
+
+
+class SymbolBar(QWidget):
+    """Row of common symbols. A click types the symbol at the cursor of the
+    text field being edited (the buttons never take the focus). With the
+    canvas focused, it is added to the selected text on the canvas."""
+
+    def __init__(self, canvas=None, message=None):
+        super().__init__()
+        self.canvas, self.message = canvas, message or (lambda t: None)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 0, 2, 0)
+        lay.setSpacing(0)
+        lab = QLabel("Symbols ")
+        lab.setStyleSheet("color: #666;")
+        lay.addWidget(lab)
+        for sym, tip in SYMBOLS:
+            b = QToolButton()
+            b.setText(sym)
+            b.setToolTip(tip + "  (inserted at the cursor)")
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setAutoRaise(True)
+            b.setMinimumWidth(26)
+            b.clicked.connect(lambda _=False, t=sym: self.insert(t))
+            lay.addWidget(b)
+        lay.addStretch(1)
+
+    def insert(self, t):
+        w = QApplication.focusWidget()
+        if isinstance(w, QLineEdit) and w.window() is self.window():
+            w.insert(t)
+        elif isinstance(w, QPlainTextEdit) and w.window() is self.window():
+            w.insertPlainText(t)
+        elif self.canvas is not None and self.canvas.append_text(t):
+            pass
+        else:
+            self.message("Click into a text field first (or select a text on the canvas)")
+
+
+class PropertyBar(QWidget):
+    """Edits the selection in the window itself, no dialogs: an arrow's type
+    and conditions, a text, or the angle to rotate atoms or molecules by.
+    Changes show on the canvas while typing."""
+
+    def __init__(self, view):
+        super().__init__()
+        self.v = view
+        self.arrow = self.titem = None
+        self._before, self._loading, self._busy = None, False, False
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 2)
+
+        def group(*widgets):
+            g = QWidget()
+            gl = QHBoxLayout(g)
+            gl.setContentsMargins(0, 0, 0, 0)
+            for w, stretch in widgets:
+                gl.addWidget(w, stretch)
+            lay.addWidget(g, 1)
+            return g
+
+        self.kind = QComboBox()
+        for k, label in ARROW_KINDS:
+            self.kind.addItem(label, k)
+        self.above = QLineEdit()
+        self.above.setPlaceholderText("above (right of a vertical arrow), e.g. H_2 ; Pd/C ; @SMILES")
+        self.below = QLineEdit()
+        self.below.setPlaceholderText("below (left), e.g. MeOH ; 80 °C")
+        self.g_arrow = group((QLabel("Arrow"), 0), (self.kind, 0), (QLabel("Above"), 0),
+                             (self.above, 1), (QLabel("Below"), 0), (self.below, 1))
+        self.text = QLineEdit()
+        self.text.setPlaceholderText("type the text: _2 subscript, ^+ superscript; Enter when done")
+        self.g_text = group((QLabel("Text"), 0), (self.text, 1))
+        self.angle = QDoubleSpinBox()
+        self.angle.setRange(-360.0, 360.0)
+        self.angle.setDecimals(1)
+        self.angle.setValue(90.0)
+        self.angle.setSuffix(" °")
+        self.angle.setToolTip("Counterclockwise; negative = clockwise")
+        b_rot, b_clean, b_reset = QPushButton("Rotate"), QPushButton("Clean up"), QPushButton("Reset")
+        b_rot.clicked.connect(lambda: self.v.rotate_by(self.angle.value()))
+        self.angle.lineEdit().returnPressed.connect(lambda: self.v.rotate_by(self.angle.value()))
+        b_clean.clicked.connect(self.v.cleanup)
+        b_clean.setToolTip("Tidy the selected atoms (the rest stays), or redraw whole "
+                           "molecules cleanly in their present orientation")
+        b_reset.clicked.connect(self.v.reset_structure)
+        b_reset.setToolTip("Remove all rotations, flips, lone pairs, H and C labels")
+        self.g_struct = group((QLabel("Rotate by"), 0), (self.angle, 0), (b_rot, 0),
+                              (b_clean, 0), (b_reset, 0), (QWidget(), 1))
+        self.hint = QLabel("Select an arrow or a text to edit it here, molecules or atoms to "
+                           "rotate them.   Ctrl: horizontal/vertical, Shift: 15° steps")
+        self.hint.setStyleSheet("color: #777;")
+        lay.addWidget(self.hint, 1)
+
+        self.kind.currentIndexChanged.connect(self._kind)
+        for e in (self.above, self.below):
+            e.textChanged.connect(self._labels)
+            e.editingFinished.connect(self._commit)
+            e.returnPressed.connect(self.v.setFocus)
+        self.text.textChanged.connect(self._text)
+        self.text.editingFinished.connect(self._text_done)
+        self.text.returnPressed.connect(self.v.setFocus)
+        view.scene().selectionChanged.connect(self.refresh)
+        view.on_atoms = self.refresh
+        view.on_edit = self.focus_field
+        self.refresh()
+
+    def refresh(self):
+        if self._loading or self._busy:
+            return
+        try:
+            sel = self.v.scene().selectedItems()
+        except RuntimeError:  # closing down
+            return
+        texts = [it for it in sel if isinstance(it, TextItem)]
+        if self.titem is not None and self.titem not in texts:
+            self._text_done()  # finish the text that was being edited
+            sel = self.v.scene().selectedItems()
+            texts = [it for it in sel if isinstance(it, TextItem)]
+        arrows = [it for it in sel if isinstance(it, ArrowItem)]
+        prev = (self.arrow, self.titem)
+        self.arrow = arrows[0] if len(sel) == 1 and arrows else None
+        self.titem = texts[0] if len(sel) == 1 and texts else None
+        struct = bool(self.v.atom_sel[1]) or any(
+            isinstance(it, MolItem) and it.mol is not None for it in sel)
+        self._loading = True
+        if self.arrow is not None:
+            m = self.arrow.m
+            self.kind.setCurrentIndex([k for k, _ in ARROW_KINDS].index(m["kind"]))
+            self.above.setText("; ".join(m.get("above", [])))
+            self.below.setText("; ".join(m.get("below", [])))
+            curved = m["kind"] in CURVED
+            self.above.setEnabled(not curved)
+            self.below.setEnabled(not curved)
+        if self.titem is not None:
+            self.text.setText(self.titem.m["text"])
+        self._loading = False
+        self.g_arrow.setVisible(self.arrow is not None)
+        self.g_text.setVisible(self.titem is not None)
+        self.g_struct.setVisible(struct and self.arrow is None and self.titem is None)
+        self.hint.setVisible(not (self.arrow or self.titem or struct))
+        if self.titem is not None and self.v.pending_before is not None:
+            self._before = self.v.pending_before  # a new text: undo to before it existed
+            self.v.pending_before = None
+        elif (self.arrow, self.titem) != prev or self._before is None:
+            self._before = self.v.snapshot()  # undo point for edits of a newly selected item
+
+    def focus_field(self, which):
+        self.refresh()
+        w = {"arrow": self.above, "text": self.text, "angle": self.angle}[which]
+        w.setFocus()
+        if which == "angle":
+            self.angle.selectAll()
+        elif which == "arrow":
+            self.above.selectAll()
+
+    def _commit(self):
+        if self._before is not None:
+            self.v.push_undo(self._before)
+        self._before = self.v.snapshot()
+
+    def _kind(self):
+        if self._loading or self.arrow is None:
+            return
+        m = self.arrow.m
+        m["kind"] = self.kind.currentData()
+        if m["kind"] in CURVED:
+            m.setdefault("ctrl", [0.5, -0.4])
+        self.above.setEnabled(m["kind"] not in CURVED)
+        self.below.setEnabled(m["kind"] not in CURVED)
+        self.arrow.refresh()
+        self._commit()
+
+    def _labels(self):
+        if self._loading or self.arrow is None:
+            return
+        for key, e in (("above", self.above), ("below", self.below)):
+            self.arrow.m[key] = [t.strip() for t in e.text().split(";") if t.strip()]
+        self.arrow.refresh()
+
+    def _text(self, t):
+        if self._loading or self.titem is None:
+            return
+        self.titem.m["text"] = t
+        self.titem.refresh()
+
+    def _text_done(self):
+        if self._busy or self.titem is None:
+            return
+        self._busy = True
+        it = self.titem
+        if not it.m["text"].strip():  # an empty text is not kept
+            self.titem = None
+            self.v.remove_text(it)
+        else:
+            it.m["text"] = it.m["text"].strip()
+            it.refresh()
+        self._commit()
+        self._busy = False
+
+
+class CanvasPanel(QWidget):
+    """Canvas with a ChemDraw-like two-column tool palette on its right."""
+
+    def __init__(self, entry_fn=None, message=None):
+        super().__init__()
+        self.view = CanvasView(entry_fn, message)
+        self.view.on_tool = self.select_tool
+        self.group, self.actions = QActionGroup(self), {}
+        self.group.setExclusive(True)
+        box = '<rect x="%d" y="%d" width="%d" height="%d" fill="none" stroke="#000000" stroke-width="1.4"/>'
+        dash = '<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#2a7de1" stroke-width="1.4" stroke-dasharray="3,2"/>'
+        dot = '<circle cx="%.1f" cy="%.1f" r="%.1f" fill="%s"/>'
+        tools = [
+            ("select", "Select and move (Esc). Drag a box to select several; hold Ctrl\n"
+                       "to move only horizontally or vertically. Drag arrow ends to\n"
+                       "re-attach them, the middle handle to bend",
+             _icon(['<polygon points="10,4 10,26 15.5,21 19.5,29.5 23,28 19,19.5 26,19.5" '
+                    'fill="#000000"/>'])),
+            ("atoms", "Atom select: click atoms (Shift adds), drag a box, double-click for the\n"
+                      "whole molecule. Drag a selected atom to rotate the selection about the\n"
+                      "atom it hangs on (Shift: 15 degree steps; Ctrl: that atom exactly\n"
+                      "level with or above/below the pivot); Left/Right keys turn by 15",
+             _icon(['<polyline points="3,22 10,14 17,22 24,14 30,20" %s/>' % _STROKE,
+                    '<rect x="13" y="9" width="17" height="16" fill="none" stroke="#2a7de1" '
+                    'stroke-width="1.4" stroke-dasharray="3,2"/>',
+                    dot % (17, 22, 3.2, "#2a7de1"), dot % (24, 14, 3.2, "#2a7de1")])),
+        ]
+        for kind, label in ARROW_KINDS:
+            if kind in CURVED:
+                els = arrow_elements(kind, (5.0, 23.0), (27.0, 23.0), (0.5, -0.75))
+            else:
+                els = arrow_elements(kind, (3.0, 16.0), (29.0, 16.0))
+            tools.append((kind, label + ": drag from molecule to molecule to connect them.\n"
+                          "Ctrl: horizontal or vertical, Shift: 15 degree steps. Select it\n"
+                          "(or double-click it) to type its conditions in the bar above",
+                          _icon(els)))
+        tools.append(("text", "Text: click and type (in the bar above the canvas), e.g. + or H_2O",
+                      _icon([], "T")))
+        buttons = []
+        for key, tip, icon in tools:
+            act = QAction(icon, tip.split(":")[0].split(" (")[0], self)
+            act.setToolTip(tip)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _=False, k=key: self.view.set_tool(k))
+            self.group.addAction(act)
+            self.actions[key] = act
+            buttons.append(act)
+        self.actions["select"].setChecked(True)
+
+        def act(tip, icon, fn):
+            a = QAction(icon, tip, self)
+            a.setToolTip(tip)
+            a.triggered.connect(fn)
+            return a
+
+        v, st = self.view, self.style()
+        structure = [
+            act("Rotate 15 degrees counterclockwise (the selected atoms or molecules)",
+                _arc_icon(True), lambda: v.rotate_by(15.0)),
+            act("Rotate 15 degrees clockwise", _arc_icon(False), lambda: v.rotate_by(-15.0)),
+            act("Rotate by an angle (typed in the bar above the canvas)", _icon([], "n°", 13),
+                v.rotate_prompt),
+            act("Clean up: tidy the selected atoms (the rest stays put), or redraw\n"
+                "the selected molecules cleanly in their present orientation",
+                _icon(['<polygon points="16,4 26,10 26,22 16,28 6,22 6,10" %s/>' % _STROKE,
+                       '<path d="M 20,2 L 30,12 M 24,2 L 30,8" stroke="#2a7de1" stroke-width="2"/>']),
+                v.cleanup),
+            act("Reset structure: undo all rotations, flips, lone pairs, H and C labels",
+                st.standardIcon(QStyle.SP_BrowserReload), v.reset_structure),
+            act("Flip left-right (a substituent: mirror it across its bond)",
+                _icon([dash % (16, 2, 16, 30), '<polygon points="13,8 13,24 4,24" fill="#000000"/>',
+                       '<polygon points="19,8 19,24 28,24" %s/>' % _STROKE]),
+                lambda: v.flip("h")),
+            act("Flip up-down (a substituent: mirror it across its bond)",
+                _icon([dash % (2, 16, 30, 16), '<polygon points="8,13 24,13 24,4" fill="#000000"/>',
+                       '<polygon points="8,19 24,19 24,28" %s/>' % _STROKE]),
+                lambda: v.flip("v")),
+            act("Lone pairs on/off: on the selected atoms, or on all heteroatoms\n"
+                "of the selected molecules",
+                _icon([text_svg("O", 16, 23, 17), dot % (13, 5, 1.6, "#000"), dot % (19, 5, 1.6, "#000"),
+                       dot % (27, 13, 1.6, "#000"), dot % (27, 19, 1.6, "#000")]),
+                lambda: v.toggle_atoms("lp")),
+            act("Hydrogens on/off: draw the H of the selected atoms (or of the\n"
+                "selected molecules) as bonds", _icon(
+                    ['<line x1="4" y1="26" x2="13" y2="18" %s/>' % _STROKE], "H", 15),
+                lambda: v.toggle_atoms("hs")),
+            act("Carbon labels on/off: write C, CH, CH2, CH3 at the selected carbons\n"
+                "(or all carbons of the selected molecules)", _icon([], "C", 18),
+                lambda: v.toggle_atoms("cl")),
+        ]
+        layout_acts = [
+            act("Align in a row (same height)", _icon([dash % (1, 16, 31, 16), box % (3, 10, 7, 12),
+                                                     box % (13, 6, 7, 20), box % (23, 12, 7, 8)]),
+                lambda: v.align("h")),
+            act("Align in a column (same x)", _icon([dash % (16, 1, 16, 31), box % (10, 3, 12, 7),
+                                                   box % (6, 13, 20, 7), box % (12, 23, 8, 7)]),
+                lambda: v.align("v")),
+            act("Re-arrange all molecules (forget their positions)",
+                _icon([box % (4, 4, 10, 10), box % (18, 4, 10, 10), box % (4, 18, 10, 10),
+                       box % (18, 18, 10, 10)]), v.rearrange),
+            act("Delete selected arrows and texts (Del)",
+                st.standardIcon(QStyle.SP_TrashIcon), v.delete_selected),
+            act("Undo (Ctrl+Z)", st.standardIcon(QStyle.SP_ArrowBack), v.undo),
+            act("Redo (Ctrl+Shift+Z)", st.standardIcon(QStyle.SP_ArrowForward), v.redo),
+        ]
+        pal = QWidget()
+        grid = QGridLayout(pal)
+        grid.setContentsMargins(2, 2, 2, 2)
+        grid.setSpacing(1)
+        row = 0
+        for title, acts in (("Draw", buttons), ("Structure", structure), ("Layout", layout_acts)):
+            lab = QLabel(title)
+            lab.setStyleSheet("color: #666; font-size: 10px;")
+            grid.addWidget(lab, row, 0, 1, 2)
+            row += 1
+            for k, a in enumerate(acts):
+                b = QToolButton()
+                b.setDefaultAction(a)
+                b.setIconSize(QSize(26, 26))
+                b.setAutoRaise(True)
+                grid.addWidget(b, row + k // 2, k % 2)
+            row += (len(acts) + 1) // 2
+        grid.setRowStretch(row, 1)
+        self.props = PropertyBar(v)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self.props)
+        lay = QHBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.view, 1)
+        lay.addWidget(pal)
+        outer.addLayout(lay, 1)
+        for seq, fn in (("Ctrl+Z", v.undo), ("Ctrl+Shift+Z", v.redo), ("Ctrl+Y", v.redo)):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+        sc = QShortcut(QKeySequence("Ctrl+A"), v)
+        sc.setContext(Qt.WidgetWithChildrenShortcut)
+        sc.activated.connect(lambda: [it.setSelected(True) for it in v.scene().items()])
+
+    def select_tool(self, key):
+        self.actions[key].setChecked(True)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, smi_path=None):
         super().__init__()
@@ -791,6 +2911,34 @@ class MainWindow(QMainWindow):
         self._thread = None
 
         form = QFormLayout()
+        # journal style: a preset, or Custom with its four values
+        self.style = QComboBox()
+        self.style.addItems(list(STYLES) + ["Custom"])
+        self.st_bond, self.st_line = QDoubleSpinBox(), QDoubleSpinBox()
+        self.st_font, self.st_space = QSpinBox(), QSpinBox()
+        for w, lo, hi, step, suf, tip in (
+                (self.st_bond, 4.0, 40.0, 0.1, " pt", "Bond length (1 cm = 28.35 pt)"),
+                (self.st_line, 0.1, 3.0, 0.05, " pt", "Line width"),
+                (self.st_font, 4, 24, 1, " pt", "Atom label and text size (whole points)"),
+                (self.st_space, 5, 40, 1, " %", "Double bond spacing, % of the bond length")):
+            w.setRange(lo, hi)
+            w.setSingleStep(step)
+            w.setSuffix(suf)
+            w.setToolTip(tip)
+            w.valueChanged.connect(self._style_values)
+        self.st_line.setDecimals(2)
+        srow = QGridLayout()
+        srow.setContentsMargins(0, 0, 0, 0)
+        for n, (lab, w) in enumerate((("Bond", self.st_bond), ("Line", self.st_line),
+                                      ("Labels", self.st_font), ("Spacing", self.st_space))):
+            srow.addWidget(QLabel(lab), n // 2, (n % 2) * 2)
+            srow.addWidget(w, n // 2, (n % 2) * 2 + 1)
+        srow.setColumnStretch(1, 1)
+        srow.setColumnStretch(3, 1)
+        self.style.currentTextChanged.connect(self._style_preset)
+        self._style_preset("ACS 1996")
+        form.addRow("Journal style", self.style)
+        form.addRow(srow)
         form.addRow("Align on core", self.core)
         form.addRow("Heteroatom", self.hetero)
         form.addRow("Preview zoom", self.zoom)
@@ -807,8 +2955,8 @@ class MainWindow(QMainWindow):
         self.live = QCheckBox("Live update while typing")
         btn_run = QPushButton("Run  (Ctrl+Enter)")
         btn_run.setDefault(True)
-        btn_copy = QPushButton("Copy SVG (selected / only one)")
-        btn_copy_all = QPushButton("Copy all as one SVG")
+        btn_copy = QPushButton("Copy SVG (selection / selected tile)")
+        btn_copy_all = QPushButton("Copy whole canvas as one SVG")
         btn_run.clicked.connect(self.render)
         btn_copy.clicked.connect(self.copy_selected)
         btn_copy_all.clicked.connect(self.copy_all)
@@ -844,11 +2992,28 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.grid_host)
 
+        self.canvas_panel = CanvasPanel(self._canvas_entry,
+                                        lambda t: self.statusBar().showMessage(t, 5000))
+        self.canvas = self.canvas_panel.view
+        self.canvas.set_zoom = lambda z: self.canvas.setTransform(
+            self.canvas.transform().fromScale(z, z))
+        self.canvas.set_zoom(self.zoom.value())
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.canvas_panel, "Canvas")
+        self.tabs.addTab(scroll, "Tiles (errors, stereo badges)")
+
         split = QSplitter()
         split.addWidget(left)
-        split.addWidget(scroll)
+        split.addWidget(self.tabs)
         split.setSizes([360, 790])
-        self.setCentralWidget(split)
+        central = QWidget()
+        cv = QVBoxLayout(central)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(0)
+        cv.addWidget(split, 1)
+        self.symbols = SymbolBar(self.canvas, lambda t: self.statusBar().showMessage(t, 5000))
+        cv.addWidget(self.symbols)
+        self.setCentralWidget(central)
 
         # ---- live update with a short debounce
         self.timer = QTimer(self, singleShot=True, interval=350)
@@ -857,6 +3022,7 @@ class MainWindow(QMainWindow):
         self.core.textChanged.connect(self._maybe_live)
         self.hetero.currentIndexChanged.connect(self.timer.start)
         self.zoom.valueChanged.connect(self.timer.start)
+        self.zoom.valueChanged.connect(lambda z: self.canvas.set_zoom(z))
         self.cols.valueChanged.connect(self.timer.start)
         for cb in (self.level, self.flip_v, self.flip_h, self.cip, self.scheme_names):
             cb.toggled.connect(self.timer.start)
@@ -870,6 +3036,11 @@ class MainWindow(QMainWindow):
     # ---- rendering
     def _draw(self, smi, template, hetero, angle):
         """One molecule through the whole pipeline -> (svg, stereo badge)."""
+        m, badge = self._prepare(smi, template, hetero, angle)
+        return render_mol(m, None, self.cip.isChecked())[0], badge
+
+    def _prepare(self, smi, template, hetero, angle):
+        """SMILES -> (molecule with its final 2D layout, stereo badge)."""
         m = build(smi, template, hetero)
         if self.level.isChecked():
             level_ends(m)
@@ -880,44 +3051,61 @@ class MainWindow(QMainWindow):
             note = "not aligned: the shared layout would draw its E/Z geometry wrongly"
             badge = (("%s | not aligned" % badge[0]) if badge else "not aligned (E/Z)",
                      True, (badge[2] + "\n" if badge else "") + note)
-        if self.cip.isChecked():
-            annotate_cip(m)
-        return svg_text(m), badge
+        return m, badge
 
-    def _draw_scheme(self, nodes, pick, hetero):
-        """Reaction-scheme line -> one SVG. Species are aligned among themselves
-        (small ones like NH3 are simply drawn on their own)."""
+    def _draw_scheme(self, nodes, branches, pick, hetero):
+        """Reaction scheme (main line plus its > branch lines) -> one SVG.
+        All species are aligned among themselves (small ones like NH3 are
+        simply drawn on their own)."""
+        for b in branches:
+            if "error" in b:
+                raise ValueError(b["error"])
         big = []
-        for n in nodes:
+        for n in nodes + [n for b in branches for n in b["nodes"]]:
             if n["type"] == "sp":
                 mol = Chem.MolFromSmiles(n["smi"])
                 if mol is not None and mol.GetNumHeavyAtoms() >= 3:
                     big.append(n["smi"])
         template = pick(big)
-        drawn = []
-        for n in nodes:
-            if n["type"] == "sp":
-                try:
-                    svg, _ = self._draw(n["smi"], template, hetero, n["angle"])
-                except Exception as e:  # noqa: BLE001
-                    raise ValueError("%s: %s" % (n["name"] or n["smi"], e))
-                n = dict(n, svg=svg)
-            elif n["type"] == "arrow":
-                n = dict(n)
-                for key in ("above", "below"):
-                    ents = []
-                    for t in n[key]:
-                        if t.startswith("@"):  # "@SMILES" = a structure on the arrow
-                            _, smi, angle = parse_entry(t[1:].strip(), 0)
-                            try:
-                                ents.append({"svg": self._draw(smi, None, hetero, angle)[0]})
-                            except Exception as e:  # noqa: BLE001
-                                raise ValueError("%s: %s" % (smi, e))
-                        else:
-                            ents.append(t)
-                    n[key] = ents
-            drawn.append(n)
-        return compose_scheme(drawn, self.scheme_names.isChecked())
+
+        def draw_all(lst):
+            return [self._draw_node(n, template, hetero) for n in lst]
+
+        segs, drawn = [draw_all(nodes)], []
+        for b in branches:
+            parent = find_species(segs, b["ref"])
+            if parent is None:
+                raise ValueError("branch: no species '%s' earlier in this scheme\n"
+                                 "(give its name or SMILES)" % b["ref"])
+            segs.append(draw_all(b["nodes"]))
+            drawn.append({"parent": parent, "dir": b["dir"], "nodes": segs[-1],
+                          "arrow": self._draw_node(b["arrow"], template, hetero)})
+        return compose_scheme(segs[0], self.scheme_names.isChecked(), size=style_font(),
+                              branches=drawn)
+
+    def _draw_node(self, n, template, hetero):
+        """Scheme node -> copy with "svg" keys for its structures."""
+        if n["type"] == "sp":
+            try:
+                svg, _ = self._draw(n["smi"], template, hetero, n["angle"])
+            except Exception as e:  # noqa: BLE001
+                raise ValueError("%s: %s" % (n["name"] or n["smi"], e))
+            return dict(n, svg=svg)
+        if n["type"] == "arrow":
+            n = dict(n)
+            for key in ("above", "below"):
+                ents = []
+                for t in n[key]:
+                    if t.startswith("@"):  # "@SMILES" = a structure on the arrow
+                        _, smi, angle = parse_entry(t[1:].strip(), 0)
+                        try:
+                            ents.append({"svg": self._draw(smi, None, hetero, angle)[0]})
+                        except Exception as e:  # noqa: BLE001
+                            raise ValueError("%s: %s" % (smi, e))
+                    else:
+                        ents.append(t)
+                n[key] = ents
+        return n
 
     def render(self):
         while self.grid.count():
@@ -945,22 +3133,28 @@ class MainWindow(QMainWindow):
             return typed  # None for "none" / a bad core
 
         mol_template = pick([it[2] for it in items if it[0] == "mol"])
-        kinds, nscheme = [], 0
+        kinds, nscheme, molobj = [], 0, {}
         for it in items:
             if it[0] == "mol":
                 _, name, smi, angle = it
                 kinds.append("mol")
                 try:
-                    svg, badge = self._draw(smi, mol_template, hetero, angle)
+                    m, badge = self._prepare(smi, mol_template, hetero, angle)
+                    svg = render_mol(m, None, self.cip.isChecked())[0]
                     self.results.append((name, svg, None, badge))
+                    molobj[len(self.results) - 1] = m
                 except Exception as e:  # noqa: BLE001
                     self.results.append((name, None, "%s\n%s" % (e, smi), None))
+            elif it[0] == "error":
+                kinds.append("scheme")
+                self.results.append(("error", None, it[1], None))
             else:
                 nscheme += 1
                 kinds.append("scheme")
                 name = "scheme_%d" % nscheme
                 try:
-                    self.results.append((name, self._draw_scheme(it[1], pick, hetero), None, None))
+                    self.results.append(
+                        (name, self._draw_scheme(it[1], it[2], pick, hetero), None, None))
                 except Exception as e:  # noqa: BLE001
                     self.results.append((name, None, str(e), None))
 
@@ -981,12 +3175,75 @@ class MainWindow(QMainWindow):
                 if col >= ncol:
                     row, col = row + 1, 0
 
+        keys, seen = [], {}
+        for j, (name, svg, _, _) in enumerate(self.results):  # canvas keys: unique names
+            seen[name] = seen.get(name, 0) + 1
+            if svg is not None:
+                keys.append((name if seen[name] == 1 else "%s#%d" % (name, seen[name]),
+                             svg, molobj.get(j)))
+        self.canvas.cip = self.cip.isChecked()
+        self.canvas.set_items(keys)
+
         if core_ok:
             nbad = sum(1 for r in self.results if r[1] is None)
             msg = "%d items" % len(self.results)
             if nbad:
-                msg += ", %d with errors" % nbad
+                msg += ", %d with errors (shown in the Tiles tab)" % nbad
             self.statusBar().showMessage(msg)
+
+    def _style_preset(self, name):
+        """Show a preset's values (editable only for Custom) and draw with it."""
+        custom = name == "Custom"
+        if not custom:
+            st = STYLES[name]
+            for w, v in ((self.st_bond, st["bond"]), (self.st_line, st["line"]),
+                         (self.st_font, int(st["font"])), (self.st_space, round(st["spacing"] * 100))):
+                w.blockSignals(True)
+                w.setValue(v)
+                w.blockSignals(False)
+            self.style.setToolTip(st["source"])
+        else:
+            self.style.setToolTip("Your own values: bond length, line width, label size and "
+                                  "double bond spacing")
+        for w in (self.st_bond, self.st_line, self.st_font, self.st_space):
+            w.setEnabled(custom)
+        self._style_values()
+
+    def _style_values(self):
+        name = self.style.currentText()
+        set_style(name, {"bond": self.st_bond.value(), "line": self.st_line.value(),
+                         "font": self.st_font.value(), "spacing": self.st_space.value() / 100.0}
+                  if name == "Custom" else None)
+        if hasattr(self, "timer"):
+            self.timer.start()
+
+    def style_dict(self):
+        d = {"name": self.style.currentText()}
+        if d["name"] == "Custom":
+            d.update(bond=self.st_bond.value(), line=self.st_line.value(),
+                     font=self.st_font.value(), spacing=self.st_space.value() / 100.0)
+        return d
+
+    def apply_style(self, d):
+        name = (d or {}).get("name", "ACS 1996")
+        if name == "Custom":
+            for w, k, f in ((self.st_bond, "bond", float), (self.st_line, "line", float),
+                            (self.st_font, "font", int), (self.st_space, "spacing", None)):
+                if k in d:
+                    w.blockSignals(True)
+                    w.setValue(round(d[k] * 100) if f is None else f(d[k]))
+                    w.blockSignals(False)
+        if self.style.findText(name) < 0:
+            name = "ACS 1996"
+        if self.style.currentText() == name:
+            self._style_preset(name)
+        else:
+            self.style.setCurrentText(name)
+
+    def _canvas_entry(self, text):
+        """'@SMILES (deg)' in a canvas arrow label -> a drawn structure."""
+        _, smi, angle = parse_entry(text[1:].strip(), 0)
+        return {"svg": self._draw(smi, None, self.hetero.currentText(), angle)[0]}
 
     # ---- actions
     def lookup(self):
@@ -1036,6 +3293,14 @@ class MainWindow(QMainWindow):
         self._to_clipboard(tile.svg, tile.name)
 
     def copy_selected(self):
+        if self.tabs.currentWidget() is self.canvas_panel:
+            svg = self.canvas.export_svg(selected_only=True)
+            if svg is None:
+                self.statusBar().showMessage(
+                    "Select something on the canvas first, or copy the whole canvas", 4000)
+            else:
+                self._to_clipboard(svg, "the selection")
+            return
         good = [t for t in self.tiles if t.svg is not None]
         if self.selected is not None:
             self.copy_svg(self.selected)
@@ -1045,13 +3310,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Click a tile to select it first, or use Copy all", 4000)
 
     def copy_all(self):
-        good = [t.svg for t in self.tiles if t.svg is not None]
-        if good:
-            self._to_clipboard(combine_svgs(good), "%d molecules" % len(good))
+        svg = self.canvas.export_svg()
+        if svg:
+            self._to_clipboard(svg, "the canvas")
 
     def load_file(self, path):
-        with open(path) as fh:
-            self.editor.setPlainText(fh.read())
+        with open(path, encoding="utf-8") as fh:
+            text, style = split_style(fh.read())
+        text, state = split_canvas_state(text)
+        self.apply_style(style)
+        self.canvas.load_state(state)
+        self.editor.setPlainText(text)
         self.setWindowTitle("ChemRD - " + os.path.basename(path))
 
     def open_smi(self):
@@ -1059,13 +3328,15 @@ class MainWindow(QMainWindow):
             self, "Open SMILES file", "", "SMILES (*.smi *.txt);;All files (*)")
         if path:
             self.load_file(path)
+            self.render()
 
     def save_smi(self):
         path, _ = QFileDialog.getSaveFileName(
             self, "Save SMILES file", "molecules.smi", "SMILES (*.smi)")
         if path:
-            with open(path, "w") as fh:
-                fh.write(self.editor.toPlainText())
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(join_canvas_state(self.editor.toPlainText(), self.canvas.state,
+                                           self.style_dict()))
             self.statusBar().showMessage("Saved " + path, 3000)
 
     def export_all(self):
@@ -1076,23 +3347,55 @@ class MainWindow(QMainWindow):
         outdir = QFileDialog.getExistingDirectory(self, "Export SVGs to folder")
         if not outdir:
             return
+        canvas = self.canvas.export_svg()
+        if canvas:
+            good.append(("canvas", canvas))
         for name, svg in good:
             safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
-            with open(os.path.join(outdir, safe + ".svg"), "w") as fh:
+            with open(os.path.join(outdir, safe + ".svg"), "w", encoding="utf-8") as fh:
                 fh.write(svg)
         self.statusBar().showMessage(
-            "Exported %d SVGs to %s" % (len(good), outdir), 5000)
+            "Exported %d SVGs (canvas.svg is the whole canvas) to %s" % (len(good), outdir), 5000)
 
 
 def selftest():
     """Headless smoke test for a frozen build: python/exe --selftest"""
     app = QApplication([])
     win = MainWindow()
-    win.editor.setPlainText("OC[C@@H](O)[C@@H](O)[C@H](O)[C@@H](O)CO sorbitol\nCC(=O)O acetic_acid\nO=Cc1ccco1 f + N NH_3 -[MeOH | 25 C]-> N=Cc1ccco1 i\n")
+    win.editor.setPlainText("OC[C@@H](O)[C@@H](O)[C@H](O)[C@@H](O)CO sorbitol\nCC(=O)O acetic_acid\n"
+                            "O=Cc1ccco1 f + N NH_3 -[MeOH | 25 C]-> N=Cc1ccco1 i -> NCc1ccco1 a\n"
+                            "> f -[O_2]-> OC(=O)c1ccco1 acid\n>^ i -> CNCc1ccco1 m\n")
     win.render()
     ok = len(win.tiles) == 3 and all(r[1] and "<svg" in r[1] for r in win.results)
-    ok = ok and "<text" in win.results[2][1]
+    ok = ok and "<text" in win.results[2][1] and win.results[2][1].count("<polygon") == 4
     ok = ok and win.results[0][3] is not None and pubchem_ok_parse()
+    cv = win.canvas  # canvas: an arrow between two molecules, saved and restored
+    k = list(cv.mols)
+    cv.state["arrows"].append({"kind": "equilibrium", "a": {"key": k[0], "off": [5, 5]},
+                               "b": {"pos": [-80, -60]}, "above": ["H_2"], "below": []})
+    cv.rebuild()
+    text, state = split_canvas_state(join_canvas_state(win.editor.toPlainText(), cv.state))
+    ok = ok and len(cv.mols) == 3 and state == json.loads(json.dumps(cv.state))
+    ok = ok and (cv.export_svg() or "").count("<polygon") >= 6
+    it = cv.mols["acetic_acid"]  # structure edits: lone pairs, rotation of a group
+    cv.set_atom_sel("acetic_acid", {2, 3})
+    cv.toggle_atoms("lp")
+    xy = cv.coords(it)
+    cv.rotate_by(30)
+    new = cv.coords(it)  # the two O turn about the C they hang on
+    ok = ok and it.svg.count("<circle") == 8 and math.dist(new[1], xy[1]) < 1e-3
+    ok = ok and math.dist(new[3], xy[3]) > 0.3 and abs(math.dist(new[3], new[1]) - math.dist(xy[3], xy[1])) < 1e-3
+    cv.set_atom_sel(None, set())  # clean up a whole molecule: unit bonds, same place
+    cv.scene().clearSelection()
+    it.setSelected(True)
+    cv.cleanup()
+    c = cv.coords(it)
+    lens = [math.dist(c[b.GetBeginAtomIdx()], c[b.GetEndAtomIdx()]) for b in it.mol.GetBonds()]
+    ok = ok and max(lens) / min(lens) < 1.05
+    win.style.setCurrentText("Nature")  # journal style: 0.381 cm bonds, 6 pt labels
+    win.render()
+    ok = ok and all(r[1] for r in win.results) and 'font-size="6"' in win.results[2][1]
+    win.style.setCurrentText("ACS 1996")
     print("selftest:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
