@@ -2897,6 +2897,7 @@ class CanvasView(QGraphicsView):
         self.entry_fn, self.message = entry_fn, (message or (lambda t: None))
         self.on_tool = None  # callback when the tool changes from here (Esc)
         self.on_edit = None  # callback: put the cursor in the property bar ("arrow", ...)
+        self.on_type = None  # callback(key event): True if the property bar took the key
         self.on_atoms = None  # callback: the atom selection changed
         self.on_struct = None  # callback(item): a molecule's structure was edited
         self.on_duplicate = None  # callback: duplicate the selection (needs the editor)
@@ -3900,6 +3901,8 @@ class CanvasView(QGraphicsView):
 
     def keyPressEvent(self, ev):
         k = ev.key()
+        if self.on_type and self.on_type(ev):  # typing meant for the text being edited
+            return
         if k in (Qt.Key_Delete, Qt.Key_Backspace):
             self.delete_selected()
         elif k == Qt.Key_Escape:
@@ -4212,6 +4215,7 @@ class PropertyBar(QWidget):
         view.scene().selectionChanged.connect(self.refresh)
         view.on_atoms = self.refresh
         view.on_edit = self.focus_field
+        view.on_type = self._type_into
         self.refresh()
 
     def refresh(self):
@@ -4257,11 +4261,39 @@ class PropertyBar(QWidget):
     def focus_field(self, which):
         self.refresh()
         w = {"arrow": self.above, "text": self.text, "angle": self.angle}[which]
-        w.setFocus()
+        w.setFocus(Qt.OtherFocusReason)
+        # Called from the canvas's mouse press: on some Windows systems (pen,
+        # touch, touchpad, input methods) the canvas takes the focus back once
+        # the click is done, and the typing goes nowhere. Focus again after it.
+        QTimer.singleShot(0, lambda: self._refocus(which, w))
         if which == "angle":
             self.angle.selectAll()
         elif which == "arrow":
             self.above.selectAll()
+
+    def _refocus(self, which, w):
+        try:
+            if w.isVisible() and not w.hasFocus() and (
+                    which != "text" or self.titem is not None):
+                w.setFocus(Qt.OtherFocusReason)
+        except RuntimeError:  # closing down
+            pass
+
+    def _type_into(self, ev):
+        """A key pressed on the canvas while a text is being edited (the focus
+        did not reach the text field): send it to the field. Backspace and
+        Delete still delete the selected text unless the Text tool is on."""
+        if self.titem is None or not self.g_text.isVisible():
+            return False
+        k, t = ev.key(), ev.text()
+        typing = bool(t) and t.isprintable() and not (
+            ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+        if not (typing or (self.v.tool == "text" and k in (
+                Qt.Key_Backspace, Qt.Key_Delete, Qt.Key_Return, Qt.Key_Enter))):
+            return False
+        self.text.setFocus(Qt.OtherFocusReason)
+        QApplication.sendEvent(self.text, ev)
+        return True
 
     def _commit(self):
         if self._before is not None:
@@ -4297,6 +4329,13 @@ class PropertyBar(QWidget):
 
     def _text_done(self):
         if self._busy or self.titem is None:
+            return
+        win = self.text.window()
+        if win.focusWidget() is self.text and not win.isActiveWindow():
+            return  # the window lost the focus for a moment (Windows): still editing
+        if QApplication.focusWidget() is self.v and self.titem.isSelected():
+            # The canvas took the focus back right after the click that made
+            # the text (Windows): keep it; it is finished when deselected.
             return
         self._busy = True
         it = self.titem
