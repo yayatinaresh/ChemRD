@@ -95,7 +95,8 @@ builder keeps what is in it. It is laid out like a reaction:
 | **Products** (right) | Like the reactants |
 
 - The **preview** shows the scheme as it will be drawn, and the line below it
-  is the scheme line it writes.
+  is the scheme line it writes. **Copy SVG** (or the main **Copy SVG**
+  button while the builder is open) copies the scheme to the clipboard.
 - **Add step →** continues the scheme: the products of this step are the
   starting materials of the next. ◀ ▶ go back and forth between the steps;
   **Remove this step** takes out the current arrow and its products.

@@ -13,7 +13,7 @@ Usage:
     python chemrd.py [molecules.smi]
     python chemrd.py --version | --selftest
 """
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 import json
 import math
 import os
@@ -31,7 +31,7 @@ import re
 from PySide6.QtGui import (
     QShortcut, QKeySequence, QAction, QActionGroup, QColor, QIcon, QImage, QPainter,
     QPainterPath, QPainterPathStroker, QPen, QPixmap, QFont, QFontMetricsF, QTextCursor,
-    QDesktopServices,
+    QDesktopServices, QPalette,
 )
 from PySide6.QtCore import (
     Qt, QTimer, QByteArray, QMimeData, QPointF, QRectF, QSize, QThread, Signal, QUrl,
@@ -4996,6 +4996,9 @@ class CanvasPanel(QWidget):
             act("Redo (Ctrl+Shift+Z)", st.standardIcon(QStyle.SP_ArrowForward), v.redo),
         ]
         pal = QWidget()
+        pal.setObjectName("toolpal")  # light, so the black icons show in a dark system theme too
+        pal.setAttribute(Qt.WA_StyledBackground, True)
+        pal.setStyleSheet("#toolpal { background: #f3f3f3; }")
         grid = QGridLayout(pal)
         grid.setContentsMargins(2, 2, 2, 2)
         grid.setSpacing(1)
@@ -5998,12 +6001,19 @@ class ReactionBuilder(QWidget):
         lay.addLayout(grid, 2)
 
         self.preview = QSvgWidget()
+        white = self.preview.palette()  # white, not the system colour (dark themes)
+        white.setColor(QPalette.Window, QColor("white"))
+        self.preview.setPalette(white)
+        self.preview.setAutoFillBackground(True)
+        self.svg = None
         self.preview_area = QScrollArea()
         self.preview_area.setWidgetResizable(False)
         self.preview_area.setAlignment(Qt.AlignCenter)
         self.preview_area.setStyleSheet("QScrollArea { background: white; }")
         self.preview_area.setMinimumHeight(170)
         self.preview_area.setWidget(self.preview)
+        self.preview_area.viewport().setPalette(white)
+        self.preview_area.viewport().setAutoFillBackground(True)
         self.note = QLabel()
         self.note.setWordWrap(True)
         lay.addWidget(QLabel("Preview"))
@@ -6021,11 +6031,16 @@ class ReactionBuilder(QWidget):
         self.b_put = QPushButton("Add to editor")
         self.b_put.setDefault(True)
         self.b_put.clicked.connect(self.put)
+        b_copy = QPushButton("Copy SVG")
+        b_copy.setToolTip("Copy the scheme in the preview to the clipboard as SVG\n"
+                          "(paste into Inkscape, Word, PowerPoint ...)")
+        b_copy.clicked.connect(self.copy_svg)
         b_close = QPushButton("Back to canvas")
         b_close.setToolTip("Go back to the canvas (the builder keeps what is in it)")
         b_close.clicked.connect(lambda: self.win.tabs.setCurrentWidget(self.win.canvas_panel))
         row.addWidget(b_clear)
         row.addStretch(1)
+        row.addWidget(b_copy)
         row.addWidget(self.b_put)
         row.addWidget(b_close)
         lay.addLayout(row)
@@ -6176,7 +6191,14 @@ class ReactionBuilder(QWidget):
             self.note.setText("<span style='color:#b00020'>%s</span>" % str(e).replace("\n", " "))
             self.b_put.setEnabled(False)
 
+    def copy_svg(self):
+        if self.svg is None:
+            self.win.statusBar().showMessage("Nothing to copy yet: fill in the reaction first", 4000)
+            return
+        self.win._to_clipboard(self.svg, "the reaction scheme")
+
     def _show_svg(self, svg):
+        self.svg = svg
         if svg is None:
             self.preview.load(QByteArray(b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'))
             self.preview.setFixedSize(1, 1)
@@ -6800,6 +6822,9 @@ class MainWindow(QMainWindow):
         self._to_clipboard(tile.svg, tile.name)
 
     def copy_selected(self):
+        if self.tabs.currentWidget() is self.builder:
+            self.builder.copy_svg()
+            return
         if self.tabs.currentWidget() is self.canvas_panel:
             svg = self.canvas.export_svg(selected_only=True)
             if svg is None:

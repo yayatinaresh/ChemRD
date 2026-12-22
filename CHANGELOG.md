@@ -4,6 +4,16 @@ Versions follow [semantic versioning](https://semver.org/): the last number
 goes up for bug fixes, the middle one for new features, the first one for
 changes that break files or habits from earlier versions.
 
+## 1.1.1 (2026-12-22)
+
+### Fixed
+- With a dark system theme (Windows dark mode), the reaction builder's
+  preview was drawn on the dark theme colour; it is white now, like the
+  canvas. The canvas tool palette is light, so its black icons show.
+- The reaction scheme in the builder can be copied: **Copy SVG** in the
+  builder, and **Copy SVG (selection / selected tile)** copies it while the
+  builder is open (it asked for a tile before).
+
 ## 1.1.0 (2026-12-22)
 
 ### Added
