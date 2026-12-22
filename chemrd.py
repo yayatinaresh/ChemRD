@@ -11,7 +11,9 @@ Self-contained: needs only rdkit and PySide6.
 
 Usage:
     python chemrd.py [molecules.smi]
+    python chemrd.py --version | --selftest
 """
+__version__ = "1.0.0"
 import json
 import math
 import os
@@ -5824,7 +5826,7 @@ class PropertiesPanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self, smi_path=None):
         super().__init__()
-        self.setWindowTitle("ChemRD")
+        self.setWindowTitle("ChemRD %s" % __version__)
         self.resize(1440, 760)
         self.results = []  # (name, svg or None, error or None)
         self.tiles = []
@@ -6410,7 +6412,7 @@ class MainWindow(QMainWindow):
         self.apply_style(style)
         self.canvas.load_state(state)
         self.editor.setPlainText(text)
-        self.setWindowTitle("ChemRD - " + os.path.basename(path))
+        self.setWindowTitle("ChemRD %s - %s" % (__version__, os.path.basename(path)))
 
     def open_smi(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -6580,6 +6582,9 @@ def pubchem_ok_parse():
 
 
 def main():
+    if "--version" in sys.argv:
+        print("ChemRD", __version__)
+        sys.exit(0)
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     app = QApplication(sys.argv)

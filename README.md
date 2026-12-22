@@ -12,11 +12,17 @@ no ChemDraw licence.
 
 ![ChemRD main window](docs/gui.png)
 
-> **Note:** this software and its documentation were written by
+> **Note:** ChemRD was made with the help of
 > [Claude](https://www.anthropic.com/claude) (Anthropic's AI model, via Claude
-> Code) with the repository owner, who specified the features and tested it.
-> Expect rough edges, and please report them as issues. ChemRD is not
-> affiliated with any other software of a similar name.
+> Code): it wrote the code and the documentation, from features the
+> repository owner specified and tried out. **Not all of the code has been
+> fully verified**, so check anything that matters (structures, masses,
+> literature values) before you publish it.
+>
+> This is a personal project, not seriously maintained: issues may not be
+> answered and there is no release schedule. If you like it, you are very
+> welcome to fork it, change it for your own needs, or send a pull request.
+> ChemRD is not affiliated with any other software of a similar name.
 
 ## Features
 
@@ -60,6 +66,19 @@ no ChemDraw licence.
 - Everything, including the canvas layout, saved in a plain `.smi` text file.
 
 ## Install and run
+
+**Ready-made programs (no Python needed):** download the latest version from
+[Releases](https://github.com/yayatinaresh/ChemRD/releases/latest):
+
+- **Windows:** `ChemRD-<version>-windows.zip`. Unzip it and run
+  `ChemRD\ChemRD.exe`. The program is not signed, so the first time Windows
+  may say "Windows protected your PC": click **More info**, then
+  **Run anyway**.
+- **Linux:** `ChemRD-<version>-linux.tar.gz`. Unpack it
+  (`tar xzf ChemRD-*-linux.tar.gz`) and run `ChemRD/ChemRD`. It needs a
+  recent distribution (glibc 2.39 or newer, e.g. Ubuntu 24.04 or Fedora 40).
+
+**From source** (any system with Python):
 
 ```bash
 micromamba create -n chemrd -c conda-forge python=3.12 rdkit pyside6 matplotlib   # or conda / mamba
@@ -153,7 +172,10 @@ Anything else as LaTeX math: `l"\Delta G^\circ_{298}"`, `l"\frac{k_B T}{h}"`
 
 ```bash
 python chemrd.py --selftest      # prints "selftest: OK"
+python chemrd.py --version       # prints "ChemRD 1.0.0"
 ```
+
+What changed in each version: [CHANGELOG](CHANGELOG.md).
 
 Use `QT_QPA_PLATFORM=offscreen` on a machine without a display.
 

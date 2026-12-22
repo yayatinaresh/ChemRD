@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+VERSION=$(python -c "import re; print(re.search(r'__version__ = \"(.*?)\"', open('chemrd.py').read()).group(1))")
+echo "Building ChemRD $VERSION"
 python -m pip install --quiet pyinstaller
 rm -rf build dist ChemRD.spec
 
@@ -12,5 +14,5 @@ python -m PyInstaller --noconfirm --windowed --name ChemRD chemrd.py
 echo "Smoke test of the built program..."
 QT_QPA_PLATFORM=offscreen ./dist/ChemRD/ChemRD --selftest
 
-(cd dist && tar czf ChemRD-linux.tar.gz ChemRD)
-echo "Done: dist/ChemRD-linux.tar.gz  (run dist/ChemRD/ChemRD)"
+(cd dist && tar czf "ChemRD-$VERSION-linux.tar.gz" ChemRD)
+echo "Done: dist/ChemRD-$VERSION-linux.tar.gz  (run dist/ChemRD/ChemRD)"

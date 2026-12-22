@@ -92,7 +92,9 @@ Then bind it to a key in your desktop or window manager (Hyprland:
 
 ## Build a standalone app
 
-Only needed to give ChemRD to someone who will not install Python. The build
+Ready-made builds of each version are on the
+[Releases](https://github.com/yayatinaresh/ChemRD/releases) page; build your
+own only if you need one for another version or system. The build
 is a PyInstaller one-folder app (it starts faster than a one-file app). Build
 on the operating system you are targeting, inside the environment that has
 rdkit and PySide6.
@@ -104,7 +106,8 @@ bash build.sh
 ```
 
 This installs PyInstaller, builds `dist/ChemRD/`, runs the result with
-`--selftest`, and writes `dist/ChemRD-linux.tar.gz`. A build made on a new
+`--selftest`, and writes `dist/ChemRD-<version>-linux.tar.gz` (the version
+is read from `__version__` in `chemrd.py`). A build made on a new
 distribution may not run on a much older one (glibc), so build on the oldest
 system you need.
 
@@ -114,7 +117,7 @@ system you need.
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-This produces `dist\ChemRD-windows.zip`. The Windows script has had less
+This produces `dist\ChemRD-<version>-windows.zip`. The Windows script has had less
 testing than the Linux one. Some managed computers block unsigned programs;
 there, a launcher (above) is simpler.
 

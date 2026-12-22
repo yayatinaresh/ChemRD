@@ -5,6 +5,8 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
+$version = (Select-String -Path .\chemrd.py -Pattern '__version__ = "(.*?)"').Matches[0].Groups[1].Value
+Write-Host "Building ChemRD $version"
 python -m pip install --quiet pyinstaller
 if ($LASTEXITCODE -ne 0) { throw "could not install pyinstaller" }
 
@@ -28,5 +30,5 @@ if ($proc.ExitCode -eq 0) {
     Write-Warning ("selftest exit code " + $proc.ExitCode + " - open dist\ChemRD\ChemRD.exe by hand to check it")
 }
 
-Compress-Archive -Path ".\dist\ChemRD" -DestinationPath ".\dist\ChemRD-windows.zip" -Force
-Write-Host "Done: dist\ChemRD-windows.zip   (run dist\ChemRD\ChemRD.exe)"
+Compress-Archive -Path ".\dist\ChemRD" -DestinationPath ".\dist\ChemRD-$version-windows.zip" -Force
+Write-Host "Done: dist\ChemRD-$version-windows.zip   (run dist\ChemRD\ChemRD.exe)"
