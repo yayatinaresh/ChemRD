@@ -45,10 +45,14 @@ no ChemDraw licence.
 - A **properties panel**: formula, masses, elemental analysis, logP, TPSA,
   Lipinski counts and all 217 RDKit descriptors; on request PubChem's CAS
   number, IUPAC name, melting and boiling points, solubility, pKa and GHS
-  hazards. Paste any of it **below the structure**.
+  hazards, and NIST WebBook thermochemistry (ΔfH°, S°, Cp, ΔvapH, Antoine
+  constants, ionization energy). Paste any of it **below the structure**.
+- **IR spectra** from the NIST WebBook (mostly gas phase), with the main
+  bands picked, ready to paste as an `IR: νmax ... cm⁻¹` line.
 - **Mass spectrometry**: m/z and isotope patterns of the common ions, a ready
   "HRMS calcd for" line, candidate fragment ions marked on the structure, and
-  PubChem reference spectra with their peaks assigned.
+  reference spectra (full NIST EI spectra, and PubChem's) with their peaks
+  assigned.
 
 **Output**
 - Plain, transparent **SVG** at true journal size: copy to the clipboard and
@@ -119,7 +123,7 @@ The [user guide](docs/README.md) covers everything in detail:
 | [Writing molecules and schemes](docs/input.md) | SMILES lines, schemes, branches, text markup, ions, stereo, alignment |
 | [The canvas](docs/canvas.md) | Arrows, text, structure editing, symbol bar, shortcuts |
 | [Journal styles](docs/journal-styles.md) | The presets, their sources and limits |
-| [Properties and mass spectra](docs/properties.md) | Properties, PubChem data, HRMS, fragments, reference spectra |
+| [Properties and mass spectra](docs/properties.md) | Properties, PubChem and NIST data, HRMS, fragments, reference MS and IR spectra |
 | [Getting the drawings out](docs/output.md) | SVG, Inkscape, Word, LaTeX, the `.smi` format |
 | [Reference](docs/reference.md) | All controls, troubleshooting, limitations, internals |
 
@@ -161,6 +165,9 @@ Use `QT_QPA_PLATFORM=offscreen` on a machine without a display.
 - Compound data and reference spectra: [PubChem](https://pubchem.ncbi.nlm.nih.gov/)
   (NCBI). Reference spectra keep the licences of their sources (NIST, MoNA,
   MassBank ...), listed in each spectrum's details.
+- Thermochemistry and IR spectra: the [NIST Chemistry WebBook](https://webbook.nist.gov/)
+  (NIST SRD 69, © U.S. Secretary of Commerce), fetched on request, not
+  included in ChemRD.
 - Journal style values: the publishers' guidelines linked in
   [Journal styles](docs/journal-styles.md).
 

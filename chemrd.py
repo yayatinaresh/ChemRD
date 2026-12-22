@@ -29,9 +29,10 @@ import re
 from PySide6.QtGui import (
     QShortcut, QKeySequence, QAction, QActionGroup, QColor, QIcon, QImage, QPainter,
     QPainterPath, QPainterPathStroker, QPen, QPixmap, QFont, QFontMetricsF, QTextCursor,
+    QDesktopServices,
 )
 from PySide6.QtCore import (
-    Qt, QTimer, QByteArray, QMimeData, QPointF, QRectF, QSize, QThread, Signal,
+    Qt, QTimer, QByteArray, QMimeData, QPointF, QRectF, QSize, QThread, Signal, QUrl,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
@@ -1093,6 +1094,441 @@ def pubchem_spectra(mol):
     if not out:
         raise ValueError("PubChem has no mass spectra for this compound")
     return out
+
+
+# ---- NIST Chemistry WebBook: thermochemistry, phase change, ion energetics, IR spectra
+# The WebBook has no API: its pages and JCAMP-DX files are read as they are.
+# Its data are (c) the U.S. Secretary of Commerce: fetched on request, never bundled.
+NIST = "https://webbook.nist.gov/cgi/cbook.cgi"
+NIST_SECTIONS = [  # (Mask, group in the properties panel), in this order
+    ("1", "NIST: gas phase thermochemistry"),
+    ("2", "NIST: condensed phase thermochemistry"),
+    ("4", "NIST: phase change"),
+    ("10", "NIST: Henry's law"),
+    ("20", "NIST: ion energetics"),
+]
+NIST_GAP = 0.5  # s between requests: the WebBook limits how fast it may be asked
+_NIST_CACHE, _NIST_IR = {}, {}
+_nist_last = [0.0]
+
+
+def _nist_get(params, timeout=25):
+    """Text of a WebBook page or file (params: dict). Requests are spaced
+    NIST_GAP apart; a rate-limit answer becomes an error."""
+    import time
+    wait = _nist_last[0] + NIST_GAP - time.time()
+    if wait > 0:
+        time.sleep(wait)
+    url = NIST + "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "ChemRD"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            t = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return ""
+        if e.code in (429, 503):
+            raise ValueError("the NIST WebBook asks to slow down: try again in a minute")
+        raise ValueError("NIST: HTTP %d" % e.code)
+    except urllib.error.URLError as e:
+        raise ValueError("no connection to the NIST WebBook (%s)" % e.reason)
+    finally:
+        _nist_last[0] = time.time()
+    if "rate limit exceeded" in t[:3000].lower():
+        raise ValueError("the NIST WebBook asks to slow down: try again in a minute")
+    return t
+
+
+def _strip_tags(h):
+    import html
+    h = re.sub(r"\s*<su[bp]>(.*?)</su[bp]>", r"\1", h, flags=re.S)  # 'cm<sup>-1</sup>' -> 'cm-1'
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", h)).split())
+
+
+def _nist_tables(page):
+    """The <table class="data"> of a WebBook page: [(label, rows)], each row
+    [(cell text in canvas markup, is a header cell)]."""
+    import html.parser
+
+    class P(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.tables, self.t, self.row, self.cell, self.depth = [], None, None, None, 0
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "table":
+                if self.t is not None:
+                    self.depth += 1
+                elif "data" in (a.get("class") or "").split():
+                    self.t = (a.get("aria-label") or "", [])
+            elif self.t is None:
+                return
+            elif tag == "tr":
+                self.row = []
+            elif tag in ("td", "th") and self.row is not None:
+                self.cell = [[], tag == "th"]
+            elif self.cell is not None and tag in ("sub", "sup"):
+                self.cell[0].append("_{" if tag == "sub" else "^{")
+            elif self.cell is not None and tag == "br":
+                self.cell[0].append(" ")
+
+        def handle_endtag(self, tag):
+            if self.t is None:
+                return
+            if tag == "table":
+                if self.depth:
+                    self.depth -= 1
+                else:
+                    self.tables.append(self.t)
+                    self.t = None
+            elif self.cell is not None and tag in ("sub", "sup"):
+                self.cell[0].append("}")
+            elif tag in ("td", "th") and self.cell is not None and self.row is not None:
+                self.row.append((" ".join("".join(self.cell[0]).split()), self.cell[1]))
+                self.cell = None
+            elif tag == "tr" and self.row is not None:
+                if self.row:
+                    self.t[1].append(self.row)
+                self.row = None
+
+        def handle_data(self, d):
+            if self.cell is not None:
+                self.cell[0].append(escape_markup(d))
+
+    p = P()
+    p.feed(page)
+    return p.tables
+
+
+def _nist_num(v):
+    """'-234. ± 2.' -> '-234 ± 2' (NIST marks significant zeros with a dot)."""
+    return re.sub(r"(\d)\.(?!\d)", r"\1", v)
+
+
+def _unit_split(h):
+    """'C_{p,gas} (J/mol*K)' -> ('C_{p,gas}', 'J/mol*K')."""
+    m = re.match(r"^(.*?)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)$", h)
+    return (m.group(1), m.group(2)) if m else (h, "")
+
+
+def _celsius(value, units):
+    """' (78.4 °C)' for a value in K, else ''."""
+    m = re.match(r"^\s*(-?\d+(?:\.\d*)?)", value)
+    if units != "K" or not m:
+        return ""
+    return " (%s °C)" % _num(round(float(m.group(1)) - 273.15, 1), 1)
+
+
+def _nist_rows(group, tables):
+    """Property rows [(group, name, value, paste, all values)] from the data
+    tables of one WebBook section."""
+    out, order = {}, []
+
+    def add(name, shown, paste, detail, prefer=False):
+        if name not in out:
+            out[name] = [shown, paste, []]
+            order.append(name)
+        elif prefer:
+            out[name][0], out[name][1] = shown, paste
+        if detail and detail not in out[name][2]:
+            out[name][2].append(detail)
+
+    for label, rows in tables:
+        rows = [r for r in rows if r]
+        if not rows:
+            continue
+        if all(r[0][1] and not any(h for _, h in r[1:]) for r in rows):
+            # transposed (Shomate equation): one column per temperature range
+            d = {r[0][0]: [c for c, _ in r[1:]] for r in rows}
+            ranges = d.pop("Temperature (K)", [])
+            refs = d.pop("Reference", [])
+            d.pop("Comment", None)
+            for j, rng in enumerate(ranges):
+                v = ", ".join("%s = %s" % (k, vals[j]) for k, vals in d.items() if j < len(vals))
+                name = "%s, %s K" % (plain(label), _nist_num(plain(rng)))
+                add(name, plain(v), None, plain(v) + (" (%s)" % plain(refs[j]) if j < len(refs) else ""))
+            continue
+        head = [c for c, _ in rows[0]] if all(h for _, h in rows[0]) else []
+        body = [[c for c, _ in r] for r in rows if not all(h for _, h in r)]
+        if head[:2] == ["Quantity", "Value"]:  # one value per row
+            col = {h: k for k, h in enumerate(head)}
+            for r in body:
+                get = lambda h: r[col[h]] if h in col and col[h] < len(r) else ""
+                q, v, u = get("Quantity"), _nist_num(get("Value")), get("Units")
+                if not q or not v:
+                    continue
+                vu = ("%s %s" % (v, u)).strip()
+                src = "; ".join(plain(x) for x in (get("Method"), get("Reference")) if x and x != "N/A")
+                add(plain(q), plain(vu) + _celsius(plain(v), u), "%s = %s" % (q, vu),
+                    plain(vu) + (" (%s)" % src if src else ""))
+            continue
+        if not head:
+            continue
+        name0, unit0 = _unit_split(head[0])
+        others = [(k, _unit_split(h)) for k, h in enumerate(head) if k
+                  and h not in ("Reference", "Comment", "Method")]
+        kref = head.index("Reference") if "Reference" in head else None
+        tcol = next((k for k, (n, _) in others if n.startswith("Temperature")), None)
+        ref = ""
+        for r in body:
+            if not r or not r[0]:
+                continue
+            if kref is not None and kref < len(r) and len(r) == len(head):
+                ref = plain(r[kref])
+            main = ("%s %s" % (_nist_num(r[0]), unit0)).strip()
+            parts = [main] + ["%s = %s %s" % ("T" if n.startswith("Temperature") else n,
+                                              _nist_num(r[k]), u)
+                              for k, (n, u) in others if k < len(r) and r[k] not in ("", "N/A")]
+            shown = plain(", ".join(p.strip() for p in parts))
+            at298 = tcol is not None and tcol < len(r) and re.match(r"^29[89](\.\d*)?$", r[tcol].strip())
+            title = plain(label) if label and label != "One dimensional data" else plain(name0)
+            add(title, shown, "%s = %s" % (name0, main)
+                if unit0 and not name0.startswith("Temperature") else None,
+                shown + (" (%s)" % ref if ref else ""), prefer=bool(at298))
+    return [(group, n, out[n][0], out[n][1], out[n][2][:40]) for n in order]
+
+
+def _nist_find(mol):
+    """(WebBook ID, the compound's page, [other IDs the search found]) of a
+    molecule, by InChI, then by the CAS number PubChem gave (if fetched);
+    or (None, None, [])."""
+    import html
+    from rdkit.Chem.inchi import MolToInchi
+    inchi = MolToInchi(mol)
+    tries = [{"InChI": inchi, "Units": "SI"}]
+    rec = _PUBCHEM_CACHE.get(Chem.MolToSmiles(mol))
+    cas = next((v for g, n, v, _, _ in (rec or {}).get("rows", []) if n == "CAS number"), None)
+    if cas:
+        tries.append({"ID": "C" + cas.replace("-", ""), "Units": "SI"})
+    for params in tries:
+        page = _nist_get(params)
+        if not page or "No Matching Species Found" in page or "Name Not Found" in page:
+            continue
+        m = (re.search(r"\?ID=([A-Z][0-9A-Z]+)&amp;Units=SI&amp;Mask=", page)
+             or re.search(r"\?ID=([A-Z][0-9A-Z]+)", page))
+        if "<title>Search Results" not in page:
+            return (m.group(1), page, []) if m else (None, None, [])
+        # several entries match (stereoisomers, racemate, labelled forms): the
+        # one with exactly this InChI, else the first
+        ids = re.findall(r'<li><a href="/cgi/cbook\.cgi\?ID=([A-Z][0-9A-Z]+)&amp;Units=SI">', page)
+        first = None
+        for cid in ids[:5]:
+            p = _nist_get({"ID": cid, "Units": "SI"})
+            first = first or (cid, p)
+            if inchi and re.search(re.escape(inchi) + r"(?![\w/,()+-])", html.unescape(p)):
+                return cid, p, [i for i in ids if i != cid]
+        if first:
+            return first + ([i for i in ids if i != first[0]],)
+    return None, None, []
+
+
+def nist_record(mol):
+    """The WebBook's thermochemistry, phase change, Henry's law and ion
+    energetics data and its list of IR spectra for a molecule:
+    {"id", "name", "url", "rows", "ir": [{"index", "label", "source"}]}. Network."""
+    smi = Chem.MolToSmiles(mol)
+    if smi in _NIST_CACHE:
+        return _NIST_CACHE[smi]
+    nid, page, others = _nist_find(mol)
+    if nid is None:
+        raise ValueError("not in the NIST WebBook")
+    m = (re.search(r'<h1 id="Top">(.*?)</h1>', page, re.S)
+         or re.search(r"<title>(.*?)</title>", page, re.S))
+    name = _strip_tags(m.group(1)) if m else nid
+    url = "%s?ID=%s&Units=SI" % (NIST, nid)
+    rows = [("NIST", "Name", name, escape_markup(name), []), ("NIST", "WebBook ID", nid, None, []),
+            ("NIST", "WebBook page", url, None, [])]
+    m = re.search(r"CAS Registry Number:</strong>\s*([\d-]+)", page)
+    if m:
+        rows.append(("NIST", "CAS number", m.group(1), "CAS %s" % m.group(1), []))
+    have = set(re.findall(r"Mask=(\w+)#", page))
+    for mask, group in NIST_SECTIONS:
+        if mask in have:
+            rows += _nist_rows(group, _nist_tables(_nist_get({"ID": nid, "Units": "SI", "Mask": mask})))
+    ir = nist_ir_list(_nist_get({"ID": nid, "Units": "SI", "Mask": "80"}), nid) if "80" in have else []
+    if not ir:  # the WebBook often files the spectra under another entry of the same
+        # compound: one the search also found, or a stereoisomer (racemate, no stereo)
+        m = re.search(r"<strong>Stereoisomers:</strong>(.*?)</ul>", page, re.S)
+        stereo = re.findall(r'\?ID=([A-Z][0-9A-Z]+)&amp;Units=SI">(.*?)</a>', m.group(1) if m else "")
+        seen = {nid}
+        for sid in [i for i in others] + [i for i, _ in stereo]:
+            if sid in seen or len(seen) > 6:
+                continue
+            seen.add(sid)
+            p = _nist_get({"ID": sid, "Units": "SI"})
+            if "Mask=80#" not in p:
+                continue
+            m = (re.search(r'<h1 id="Top">(.*?)</h1>', p, re.S) or re.search(r"<title>(.*?)</title>", p, re.S))
+            for e in nist_ir_list(_nist_get({"ID": sid, "Units": "SI", "Mask": "80"}), sid):
+                e["label"] = "%s: %s" % (_strip_tags(m.group(1)) if m else sid, e["label"])
+                ir.append(e)
+    rec = {"id": nid, "name": name, "url": url, "rows": rows, "ir": ir}
+    _NIST_CACHE[smi] = rec
+    return rec
+
+
+def nist_ir_list(page, nid=""):
+    """IR spectra listed on the WebBook IR page of compound nid:
+    [{"id", "index", "label", "source", "set"}], full-range gas spectra first,
+    high-resolution sets last."""
+    out, source = [], ""
+    for m in re.finditer(r"Data compiled by:</strong>(.*?)</p>|<li>(.*?)</li>", page, re.S):
+        if m.group(1) is not None:
+            source = _strip_tags(m.group(1))
+            continue
+        li = m.group(2)
+        links = re.findall(r'href="[^"]*Type=IR-SPEC&amp;Index=(\d+)[^"]*"[^>]*>(.*?)</a>', li, re.S)
+        if not links:
+            continue
+        if len(links) == 1 and not li.split("<a", 1)[0].strip():
+            out.append({"id": nid, "index": int(links[0][0]), "label": _strip_tags(links[0][1]),
+                        "source": source, "set": False})
+        else:  # one setup, several resolutions
+            desc = _strip_tags(li.split("<br", 1)[0].split("<a", 1)[0])
+            for k, res in links:
+                out.append({"id": nid, "index": int(k),
+                            "label": "%s; %s cm-1 resolution" % (desc, _strip_tags(res)),
+                            "source": source, "set": True})
+    if not out:  # a single spectrum is shown on the page itself, not listed
+        m = re.search(r"<h3>(.*?)</h3>", page.split('id="IR-Spec"', 1)[-1], re.S)
+        for k in sorted(set(re.findall(r"JCAMP=[A-Z0-9]+&amp;Index=(\d+)&amp;Type=IR", page)), key=int):
+            out.append({"id": nid, "index": int(k), "label": _strip_tags(m.group(1)) if m else "spectrum",
+                        "source": source, "set": False})
+    out.sort(key=lambda s: (s["set"], not s["label"].lower().startswith("gas"), s["index"]))
+    return out
+
+
+def parse_jcamp(text):
+    """A JCAMP-DX IR spectrum (AFFN (X++(Y..Y)) or (XY..XY) data) ->
+    {"x": cm-1, "y": % transmittance, "head": {labels}}."""
+    head, xs, ys, form = {}, [], [], None
+    for line in text.splitlines():
+        if line.startswith("##"):
+            k, _, v = line[2:].partition("=")
+            k = k.strip().upper()
+            if k == "END":
+                break
+            if k in ("XYDATA", "XYPOINTS", "PEAK TABLE"):
+                form = v.strip().upper()
+            else:
+                form = None
+                head[k] = v.strip()
+            continue
+        if form is None or line.startswith("$$"):
+            continue
+        if re.search(r"[@A-DF-Za-df-z%]", line):  # SQZ/DIF/DUP characters
+            raise ValueError("this spectrum is stored compressed, which is not supported")
+        nums = [float(t) for t in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?", line)]
+        xs.append(nums)
+    if not xs:
+        raise ValueError(head.get("TITLE") or "no spectrum")
+    f = lambda k, d: float(head[k]) if head.get(k, "").strip() else d
+    xf, yf = f("XFACTOR", 1.0), f("YFACTOR", 1.0)
+    x, y = [], []
+    if "X++" in (form or ""):
+        npts = f("NPOINTS", 0)
+        dx = f("DELTAX", (f("LASTX", 0) - f("FIRSTX", 0)) / max(npts - 1, 1))
+        for nums in xs:
+            if len(nums) < 2:
+                continue
+            x0 = nums[0] * xf
+            for j, v in enumerate(nums[1:]):
+                x.append(x0 + j * dx)
+                y.append(v * yf)
+    else:
+        for nums in xs:
+            for j in range(0, len(nums) - 1, 2):
+                x.append(nums[j] * xf)
+                y.append(nums[j + 1] * yf)
+    xu, yu = head.get("XUNITS", "").upper(), head.get("YUNITS", "").upper()
+    if xu.startswith("MICRO"):
+        x = [1e4 / v if v else 0.0 for v in x]
+    if yu.startswith("ABSORB"):
+        y = [100.0 * 10 ** -max(min(v, 6.0), -1.0) for v in y]
+    elif max(y) <= 1.5:
+        y = [100.0 * v for v in y]
+    pts = sorted(zip(x, y))
+    return {"x": [p[0] for p in pts], "y": [p[1] for p in pts], "head": head}
+
+
+def nist_ir(nid, index):
+    """IR spectrum number index of a WebBook compound (parse_jcamp). Network."""
+    key = (nid, index)
+    if key not in _NIST_IR:
+        _NIST_IR[key] = parse_jcamp(_nist_get({"JCAMP": nid, "Index": index, "Type": "IR"}))
+    return _NIST_IR[key]
+
+
+def nist_ms(mol):
+    """The WebBook's EI mass spectra of a molecule (full peak lists), in the
+    form of pubchem_spectra. Network."""
+    rec = _NIST_CACHE.get(Chem.MolToSmiles(mol))
+    if rec:
+        nid, others = rec["id"], []
+        page = _nist_get({"ID": nid, "Units": "SI"})
+    else:
+        nid, page, others = _nist_find(mol)
+        if nid is None:
+            raise ValueError("not in the NIST WebBook")
+    m = re.search(r"<strong>Stereoisomers:</strong>(.*?)</ul>", page or "", re.S)
+    cands = [(nid, page)] + [(i, None) for i in others + re.findall(
+        r'\?ID=([A-Z][0-9A-Z]+)&amp;Units=SI">', m.group(1) if m else "")]
+    out, seen = [], set()
+    for cid, p in cands:  # the matching entry, else the first related one with a spectrum
+        if cid in seen or len(seen) > 6 or out:
+            continue
+        seen.add(cid)
+        p = p or _nist_get({"ID": cid, "Units": "SI"})
+        if "Mask=200#" not in p:
+            continue
+        ms = _nist_get({"ID": cid, "Units": "SI", "Mask": "200"})
+        for k in sorted(set(re.findall(r"JCAMP=[A-Z0-9]+&amp;Index=(\d+)&amp;Type=Mass", ms)), key=int)[:3]:
+            sp = parse_jcamp(_nist_get({"JCAMP": cid, "Index": k, "Type": "Mass"}))
+            top = max(sp["y"]) if sp["y"] else 0
+            if not top:
+                continue
+            hd = sp["head"]
+            no = hd.get("$NIST MASS SPEC NO", "")
+            name = hd.get("TITLE", cid)
+            out.append({"title": "NIST EI%s, %s" % ((" #" + no) if no else "", name),
+                        "kind": "EI", "precursor": "M+•", "src": "NIST",
+                        "peaks": [(x, 100.0 * y / top) for x, y in zip(sp["x"], sp["y"]) if y > 0],
+                        "info": "; ".join("%s: %s" % (lab, hd[key]) for key, lab in (
+                            ("ORIGIN", "Origin"), ("OWNER", "Owner"), ("$NIST MASS SPEC NO", "NIST MS number"),
+                            ("CAS REGISTRY NO", "CAS")) if hd.get(key)) + "; data © U.S. Secretary of Commerce",
+                        "id": no or cid})
+    if not out:
+        raise ValueError("the NIST WebBook has no mass spectrum of this compound")
+    return out
+
+
+def ir_peaks(x, y, n=12):
+    """The strongest bands of a %T spectrum: [(cm-1, 's'|'m'|'w')], high to low."""
+    if len(x) < 5:
+        return []
+    a = [-math.log10(max(v, 0.01) / 100.0) if v < 100 else 0.0 for v in y]
+    step = max((x[-1] - x[0]) / (len(x) - 1), 1e-6)
+    w, far = max(1, int(12 / step)), max(2, int(60 / step))
+    top = max(a) or 1.0
+    found = []
+    for i in range(len(a)):
+        lo, hi = max(0, i - w), min(len(a), i + w + 1)
+        if a[i] <= 0 or a[i] < max(a[lo:hi]) or (found and i - found[-1] <= w):
+            continue
+        base = min(a[max(0, i - far):min(len(a), i + far + 1)])
+        if a[i] - base >= 0.06 * top and a[i] >= 0.05 * top:
+            found.append(i)
+    best = sorted(found, key=lambda i: -a[i])[:n]
+    tag = lambda v: "s" if v >= 0.6 * top else ("m" if v >= 0.3 * top else "w")
+    return [(round(x[i]), tag(a[i])) for i in sorted(best, key=lambda i: -x[i])]
+
+
+def ir_state(head):
+    """'gas', 'liquid', 'solution', 'KBr' ... from a JCAMP header."""
+    s = head.get("STATE", "").strip()
+    w = re.split(r"[\s;(,]", s, 1)[0] if s else ""
+    return w if w.isupper() and len(w) <= 4 and w not in ("GAS",) else w.lower()
 
 
 # ---- fragments (in-silico, rule based; no intensities)
@@ -4624,6 +5060,85 @@ class SpectrumPlot(QWidget):
                 p.drawText(QPointF(xx - lw / 2, base - h * i / 100.0 - 3), lab)
 
 
+class IRPlot(QWidget):
+    """IR spectrum: % transmittance against wavenumber (high on the left),
+    the picked bands labelled."""
+
+    def __init__(self, height=200):
+        super().__init__()
+        self.x, self.y, self.peaks, self.title = [], [], [], ""
+        self.setMinimumHeight(height)
+
+    def set_spectrum(self, x, y, peaks=(), title=""):
+        self.x, self.y, self.peaks, self.title = list(x), list(y), list(peaks), title
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("white"))
+        f = p.font()
+        f.setPointSizeF(7.5)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        left, right, top, bottom = 30.0, 10.0, 22.0, 30.0
+        w, h = self.width() - left - right, self.height() - top - bottom
+        p.setPen(QColor("#777"))
+        p.drawText(QPointF(left, 12.0), self.title)
+        if len(self.x) < 2 or w < 40 or h < 20:
+            return
+        lo = math.floor(self.x[0] / 100.0) * 100.0
+        hi = math.ceil(self.x[-1] / 100.0) * 100.0
+        if hi <= lo:
+            return
+        X = lambda v: left + (hi - v) / (hi - lo) * w
+        Y = lambda t: top + (100.0 - max(0.0, min(t, 100.0))) / 100.0 * h
+        p.setPen(QPen(QColor("#bbb"), 1))
+        p.drawRect(QRectF(left, top, w, h))
+        p.setPen(QColor("#777"))
+        for t in (0, 50, 100):
+            lab = str(t)
+            p.drawText(QPointF(left - 4 - fm.horizontalAdvance(lab), Y(t) + 3), lab)
+        step = 500.0 if hi - lo > 1500 else 100.0
+        v = math.ceil(lo / step) * step
+        while v <= hi:
+            lab = "%d" % v
+            p.drawLine(QPointF(X(v), top + h), QPointF(X(v), top + h + 3))
+            p.drawText(QPointF(X(v) - fm.horizontalAdvance(lab) / 2, top + h + 13), lab)
+            v += step
+        cap = "wavenumber (cm⁻¹)    % transmittance"
+        p.drawText(QPointF(left + w - fm.horizontalAdvance(cap), top + h + 25), cap)
+        cols = {}  # one pixel column: lowest and highest point, so large spectra stay fast
+        for xv, yv in zip(self.x, self.y):
+            k = int(X(xv))
+            if k in cols:
+                cols[k] = (min(cols[k][0], yv), max(cols[k][1], yv))
+            else:
+                cols[k] = (yv, yv)
+        path = QPainterPath()
+        for n, k in enumerate(sorted(cols)):
+            a, b = cols[k]
+            if n == 0:
+                path.moveTo(k, Y(a))
+            else:
+                path.lineTo(k, Y(a))
+            if b != a:
+                path.lineTo(k, Y(b))
+        p.setPen(QPen(QColor("black"), 1.1))
+        p.drawPath(path)
+        p.setPen(_BLUE)
+        taken = []
+        for wn, _ in self.peaks:
+            i = min(range(len(self.x)), key=lambda j: abs(self.x[j] - wn))
+            xx, yy = X(wn), Y(self.y[i])
+            lab = "%d" % wn
+            lw = fm.horizontalAdvance(lab)
+            span = (xx - lw / 2 - 1, xx + lw / 2 + 1)
+            if all(span[1] < a or span[0] > b for a, b in taken):
+                taken.append(span)
+                p.drawText(QPointF(xx - lw / 2, min(yy + 11, top + h - 2)), lab)
+
+
 class PropertiesPanel(QWidget):
     """Properties of the selected molecule (RDKit, and PubChem on request),
     its ions, isotope pattern, candidate fragments and PubChem's reference
@@ -4675,12 +5190,22 @@ class PropertiesPanel(QWidget):
         b_copy = QPushButton("Copy")
         b_copy.setToolTip("Copy the ticked properties (all, if none is ticked) as tab-separated text")
         b_copy.clicked.connect(self.copy_props)
+        b_nist = QPushButton("Fetch from NIST")
+        b_nist.setToolTip("Sends the structure (InChI, or the CAS number from PubChem) to the NIST\n"
+                          "Chemistry WebBook (webbook.nist.gov) and adds its gas and condensed phase\n"
+                          "thermochemistry, phase change data (b.p., m.p., ΔvapH, Antoine), Henry's\n"
+                          "law and ion energetics data, and its IR spectra (IR tab)")
+        b_nist.clicked.connect(lambda: self.fetch_nist(self.b_nist))
+        self.b_nist = b_nist
+        fetch = QHBoxLayout()
+        fetch.addWidget(b_pub)
+        fetch.addWidget(b_nist)
         row = QHBoxLayout()
-        row.addWidget(b_pub)
         row.addWidget(b_paste, 1)
         row.addWidget(b_copy)
         v.addWidget(self.filter)
         v.addWidget(self.tree, 1)
+        v.addLayout(fetch)
         v.addLayout(row)
         tabs.addTab(w, "Properties")
 
@@ -4736,12 +5261,19 @@ class PropertiesPanel(QWidget):
         r = QHBoxLayout()
         b_spec = QPushButton("Reference spectra")
         b_spec.setToolTip("Fetch the experimental mass spectra PubChem holds for this compound\n"
-                          "(GC-MS, LC-MS, MS/MS; five highest peaks each) and assign their peaks")
+                          "(GC-MS, LC-MS, MS/MS; five highest peaks each), and with NIST ticked\n"
+                          "the full EI spectra of the NIST WebBook, and assign their peaks")
         b_spec.clicked.connect(self.fetch_spectra)
         self.b_spec = b_spec
+        self.ms_nist = QCheckBox("NIST")
+        self.ms_nist.setChecked(True)
+        self.ms_nist.setToolTip("Also fetch the full EI mass spectra of the NIST Chemistry WebBook\n"
+                                "(all peaks; listed first). Without them, or if NIST has none,\n"
+                                "only PubChem's spectra are shown")
         self.spec = QComboBox()
         self.spec.currentIndexChanged.connect(self._spectrum)
         r.addWidget(b_spec)
+        r.addWidget(self.ms_nist)
         r.addWidget(self.spec, 1)
         bv.addLayout(r)
         self.spec_plot = SpectrumPlot(100)
@@ -4760,6 +5292,49 @@ class PropertiesPanel(QWidget):
         ms.addWidget(bot)
         ms.setSizes([170, 260, 260])
         tabs.addTab(ms, "Mass spec")
+
+        # ---- IR (NIST)
+        ir = QWidget()
+        iv = QVBoxLayout(ir)
+        iv.setContentsMargins(2, 4, 2, 2)
+        r = QHBoxLayout()
+        self.b_nist_ir = QPushButton("Fetch from NIST")
+        self.b_nist_ir.setToolTip("Fetch the IR spectra the NIST Chemistry WebBook holds for this\n"
+                                  "compound (with its thermochemistry, see the Properties tab)")
+        self.b_nist_ir.clicked.connect(lambda: self.fetch_nist(self.b_nist_ir))
+        self.ir_combo = QComboBox()
+        self.ir_combo.currentIndexChanged.connect(self._ir_changed)
+        r.addWidget(self.b_nist_ir)
+        r.addWidget(self.ir_combo, 1)
+        iv.addLayout(r)
+        self.ir_info = QLabel("Gas phase (and other) IR spectra from the NIST Chemistry WebBook")
+        self.ir_info.setWordWrap(True)
+        self.ir_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.ir_info.setStyleSheet("color: #666;")
+        iv.addWidget(self.ir_info)
+        self.ir_plot = IRPlot(200)
+        iv.addWidget(self.ir_plot, 1)
+        self.ir_text = QLabel()
+        self.ir_text.setWordWrap(True)
+        self.ir_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        iv.addWidget(self.ir_text)
+        r = QHBoxLayout()
+        b = QPushButton("Paste bands")
+        b.setToolTip("Put 'IR (gas): νmax 2985 (s), ... cm⁻¹' below the molecule\n"
+                     "(bands picked from the spectrum: s, m, w = strong, medium, weak)")
+        b.clicked.connect(self.paste_ir)
+        r.addWidget(b, 1)
+        b = QPushButton("Copy data")
+        b.setToolTip("Copy the spectrum as two tab-separated columns: cm⁻¹ and % transmittance")
+        b.clicked.connect(self.copy_ir)
+        r.addWidget(b)
+        b = QPushButton("WebBook page")
+        b.setToolTip("Open the compound's page of the NIST Chemistry WebBook in the browser")
+        b.clicked.connect(self.open_nist)
+        r.addWidget(b)
+        iv.addLayout(r)
+        tabs.addTab(ir, "IR")
+        self.nist, self.ir_spec = None, None
         self.tabs = tabs
         self.setMinimumWidth(260)
 
@@ -4783,6 +5358,7 @@ class PropertiesPanel(QWidget):
         self.spec.blockSignals(False)
         self.spec_plot.set_peaks([])
         self.peak_tree.clear()
+        self._show_nist(_NIST_CACHE.get(smi) if smi else None)
         if mol is None:
             it = self.canvas.mols.get(key) if key else None
             self.head.setText("%s: finish the step first (atoms ringed in red)" % key
@@ -4845,6 +5421,9 @@ class PropertiesPanel(QWidget):
         rec = _PUBCHEM_CACHE.get(self.smi)
         if rec:
             self._add_pubchem(rec)
+        rec = _NIST_CACHE.get(self.smi)
+        if rec:
+            self._add_pubchem(rec)  # same row format
         for k in range(self.tree.topLevelItemCount()):
             g = self.tree.topLevelItem(k)
             g.setExpanded(not g.text(0).startswith("All RDKit"))
@@ -4992,19 +5571,145 @@ class PropertiesPanel(QWidget):
             return
         mol = Chem.Mol(self.mol)
 
-        def done(spectra, err):
+        use_nist = self.ms_nist.isChecked()
+
+        def job():
+            got, errs = [], []
+            for name, fn, on in (("NIST", nist_ms, use_nist), ("PubChem", pubchem_spectra, True)):
+                if not on:
+                    continue
+                try:
+                    got += fn(mol)
+                except ValueError as e:  # one source failing leaves the other
+                    errs.append("%s: %s" % (name, e))
+            if not got:
+                raise ValueError("; ".join(errs))
+            return got, errs
+
+        def done(res, err):
             if err:
-                self.message("PubChem: %s" % err)
+                self.message(err)
                 return
-            spectra.sort(key=lambda s: (s["kind"] != "EI", s["title"]))
+            spectra, errs = res
+            spectra.sort(key=lambda s: (s.get("src") != "NIST", s["kind"] != "EI", s["title"]))
             self.spectra = spectra
             self.spec.clear()
             for s in spectra:
                 self.spec.addItem(s["title"])
-            self.message("%d reference spectra from PubChem" % len(spectra))
+            n = sum(s.get("src") == "NIST" for s in spectra)
+            self.message("%d reference spectra (%d from NIST, %d from PubChem)%s"
+                         % (len(spectra), n, len(spectra) - n, ("; " + "; ".join(errs)) if errs else ""))
 
-        self.message("Asking PubChem for mass spectra ...")
-        self._run(lambda: pubchem_spectra(mol), done, self.b_spec)
+        self.message("Asking %s for mass spectra ..." % ("NIST and PubChem" if use_nist else "PubChem"))
+        self._run(job, done, self.b_spec)
+
+    def fetch_nist(self, button):
+        if self.mol is None:
+            self.message("Select a molecule first")
+            return
+        mol = Chem.Mol(self.mol)
+
+        def job():
+            rec = nist_record(mol)
+            if rec["ir"]:
+                try:
+                    nist_ir(rec["ir"][0]["id"], rec["ir"][0]["index"])
+                except ValueError:
+                    pass  # shown when it is picked in the IR tab
+            return rec
+
+        def done(rec, err):
+            if err:
+                self.message("NIST: %s" % err)
+                return
+            self._fill_props()
+            self._show_nist(rec)
+            self.message("NIST WebBook %s: %d entries, %d IR spectra"
+                         % (rec["id"], len(rec["rows"]), len(rec["ir"])))
+
+        self.message("Asking the NIST Chemistry WebBook (a few seconds) ...")
+        self._run(job, done, button)
+
+    # ---- IR (NIST)
+    def _show_nist(self, rec):
+        """Fill the IR tab from a NIST record (None: empty it)."""
+        self.nist, self.ir_spec = rec, None
+        self.ir_combo.blockSignals(True)
+        self.ir_combo.clear()
+        for s in (rec or {}).get("ir", []):
+            self.ir_combo.addItem(s["label"])
+            self.ir_combo.setItemData(self.ir_combo.count() - 1, s["source"], Qt.ToolTipRole)
+        self.ir_combo.blockSignals(False)
+        self.ir_plot.set_spectrum([], [])
+        self.ir_text.setText("")
+        if rec is None:
+            self.ir_info.setText("Gas phase (and other) IR spectra from the NIST Chemistry WebBook")
+        elif not rec["ir"]:
+            self.ir_info.setText("The NIST WebBook has no IR spectrum of %s (nor of its "
+                                 "stereoisomers)" % rec["name"])
+        else:
+            self._ir_changed()
+
+    def _ir_changed(self):
+        k = self.ir_combo.currentIndex()
+        if self.nist is None or not 0 <= k < len(self.nist["ir"]):
+            return
+        entry = self.nist["ir"][k]
+        nid = entry.get("id") or self.nist["id"]
+        if (nid, entry["index"]) in _NIST_IR:
+            self._ir_show(_NIST_IR[(nid, entry["index"])], entry)
+            return
+
+        def done(sp, err):
+            if self.ir_combo.currentIndex() != k:
+                return
+            if err:
+                self.ir_info.setText("NIST: %s" % err)
+                self.message("NIST: %s" % err)
+                return
+            self._ir_show(sp, entry)
+
+        self.ir_info.setText("Fetching the spectrum ...")
+        self.ir_plot.set_spectrum([], [])
+        self._run(lambda: nist_ir(nid, entry["index"]), done, self.b_nist_ir)
+
+    def _ir_show(self, sp, entry):
+        self.ir_spec = sp
+        peaks = ir_peaks(sp["x"], sp["y"])
+        hd = sp["head"]
+        state = ir_state(hd)
+        self.ir_plot.set_spectrum(sp["x"], sp["y"], peaks, hd.get("TITLE", ""))
+        self.ir_info.setText("%s. %s. %s; data © U.S. Secretary of Commerce (NIST)."
+                             % (hd.get("STATE") or entry["label"], entry["source"],
+                                hd.get("ORIGIN", "")))
+        self.ir_text.setText("IR (%s): νmax %s cm⁻¹" % (
+            state or "?", ", ".join("%d (%s)" % b for b in peaks)) if peaks else "")
+
+    def paste_ir(self):
+        if not self._need_canvas():
+            return
+        if self.ir_spec is None:
+            self.message("Fetch an IR spectrum from NIST first (IR tab)")
+            return
+        peaks = ir_peaks(self.ir_spec["x"], self.ir_spec["y"])
+        state = ir_state(self.ir_spec["head"]) or "gas"
+        self.canvas.text_below(self.key, "IR (%s): ν_{max} %s cm^{-1}" % (
+            escape_markup(state), ", ".join("%d (%s)" % b for b in peaks)), "ir")
+
+    def copy_ir(self):
+        if self.ir_spec is None:
+            self.message("Fetch an IR spectrum from NIST first (IR tab)")
+            return
+        sp = self.ir_spec
+        QApplication.clipboard().setText("cm-1\t%T\n" + "\n".join(
+            "%.2f\t%.3f" % xy for xy in zip(sp["x"], sp["y"])))
+        self.message("Copied %d points" % len(sp["x"]))
+
+    def open_nist(self):
+        if self.nist is None:
+            self.message("Fetch from NIST first")
+            return
+        QDesktopServices.openUrl(QUrl(self.nist["url"]))
 
     # ---- mass spectrometry
     def _ion_changed(self):
@@ -5088,7 +5793,8 @@ class PropertiesPanel(QWidget):
                 + ["%s (%+.1f mDa)" % (formula_text(fm, ion[2]), e * 1000) for fm, e in sf])
                 + "\n\n" + s["info"][:400])
             it.setData(0, Qt.UserRole, fr[0] if fr else None)
-        self.spec_plot.set_peaks(sorted(s["peaks"]), "%s (PubChem %s)" % (s["title"], s["id"]),
+        self.spec_plot.set_peaks(sorted(s["peaks"]), s["title"] if s.get("src") == "NIST"
+                                 else "%s (PubChem %s)" % (s["title"], s["id"]),
                                  1 if nominal else 4, hot)
 
     def _peak_selected(self):
@@ -5108,8 +5814,9 @@ class PropertiesPanel(QWidget):
             return
         s = self.spectra[k]
         nominal = all(abs(m - round(m, 1)) < 1e-9 for m, _ in s["peaks"])
+        strong = sorted(s["peaks"], key=lambda t: -t[1])[:12]  # full spectra: the 12 strongest
         peaks = ", ".join("%s (%.0f)" % (("%.0f" if nominal else "%.4f") % m, i)
-                          for m, i in sorted(s["peaks"], key=lambda t: -t[0]))
+                          for m, i in sorted(strong, key=lambda t: -t[0]))
         src = s["kind"]
         self.canvas.text_below(self.key, "MS (%s) m/z (%%): %s" % (src, peaks), "ms")
 
@@ -5750,7 +6457,7 @@ def selftest():
     win.render()
     ok = len(win.tiles) == 3 and all(r[1] and "<svg" in r[1] for r in win.results)
     ok = ok and "<text" in win.results[2][1] and win.results[2][1].count("<polygon") == 4
-    ok = ok and win.results[0][3] is not None and pubchem_ok_parse()
+    ok = ok and win.results[0][3] is not None and pubchem_ok_parse() and nist_ok_parse()
     cv = win.canvas  # canvas: an arrow between two molecules, saved and restored
     k = list(cv.mols)
     cv.state["arrows"].append({"kind": "equilibrium", "a": {"key": k[0], "off": [5, 5]},
@@ -5832,6 +6539,29 @@ def selftest():
         pass
     print("selftest:", "OK" if ok else "FAILED")
     return 0 if ok else 1
+
+
+def nist_ok_parse():
+    """Offline check of the NIST WebBook parsers (a table, an IR list, a JCAMP file)."""
+    page = ('<table class="data" aria-label="One dimensional data"><tr><th>Quantity</th><th>Value</th>'
+            '<th>Units</th><th>Method</th><th>Reference</th></tr><tr><td>T<sub>boil</sub></td>'
+            '<td>351.5 &plusmn; 0.2</td><td>K</td><td>AVG</td><td>N/A</td></tr></table>')
+    rows = _nist_rows("NIST", _nist_tables(page))
+    ok = rows and rows[0][1] == "Tboil" and rows[0][2] == "351.5 ± 0.2 K (78.4 °C)"
+    ok = ok and rows[0][3] == "T_{boil} = 351.5 ± 0.2 K"
+    ir = nist_ir_list('Data compiled by:</strong> X</p><ul><li><a href="/cgi/cbook.cgi?ID=C1&amp;'
+                      'Type=IR-SPEC&amp;Index=3#IR-SPEC">gas</a></li></ul>')
+    ok = ok and ir == [{"id": "", "index": 3, "label": "gas", "source": "X", "set": False}]
+    one = nist_ir_list('<h2 id="IR-Spec">IR</h2><h3>Gas Phase Spectrum</h3><a href="/cgi/cbook.cgi?'
+                       'JCAMP=C1&amp;Index=0&amp;Type=IR">JCAMP-DX</a>', "C1")  # a single spectrum
+    ok = ok and [(e["id"], e["index"], e["label"]) for e in one] == [("C1", 0, "Gas Phase Spectrum")]
+    ms = parse_jcamp("##TITLE=t\n##XUNITS=M/Z\n##YUNITS=RELATIVE INTENSITY\n##PEAK TABLE=(XY..XY)\n"
+                     "15,240 43,3723\n120,9999\n##END=")  # an EI mass spectrum
+    ok = ok and ms["x"] == [15, 43, 120] and ms["y"] == [240, 3723, 9999]
+    sp = parse_jcamp("##TITLE=t\n##XUNITS=1/CM\n##YUNITS=ABSORBANCE\n##YFACTOR=0.01\n"
+                     "##DELTAX=10\n##XYDATA=(X++(Y..Y))\n1000 0 0 100 0 0\n##END=")
+    ok = ok and sp["x"] == [1000, 1010, 1020, 1030, 1040] and abs(sp["y"][2] - 10.0) < 1e-9
+    return bool(ok)
 
 
 def pubchem_ok_parse():

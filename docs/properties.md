@@ -4,17 +4,20 @@
 
 Press **Properties** at the top right of the canvas to open the panel (press
 it again to hide it; it starts hidden). It shows data for the molecule selected on
-the canvas (or the selected tile): computed properties, PubChem data, ions,
-isotope patterns, candidate fragments and reference mass spectra. What you
+the canvas (or the selected tile): computed properties, PubChem and NIST data,
+ions, isotope patterns, candidate fragments, reference mass spectra and IR
+spectra. What you
 need for a paper or an SI can be pasted straight under the structure.
 
 - [Properties tab](#properties-tab)
 - [Pasting properties below a molecule](#pasting-properties-below-a-molecule)
+- [NIST data](#nist-data)
 - [Mass spec tab](#mass-spec-tab)
 - [Fragments](#fragments)
 - [Reference spectra](#reference-spectra)
 - [Worked example: characterisation data for aspirin](#worked-example-characterisation-data-for-aspirin)
-- [What is sent to PubChem](#what-is-sent-to-pubchem)
+- [IR tab](#ir-tab)
+- [What is sent to PubChem and NIST](#what-is-sent-to-pubchem-and-nist)
 - [How the numbers are computed](#how-the-numbers-are-computed)
 
 ![Properties of aspirin, pasted below it](properties_gui.png)
@@ -55,6 +58,36 @@ them. PubChem's answers are kept for the rest of the session.
 
 **Copy** puts the ticked rows (all rows, if none is ticked) on the clipboard
 as tab-separated text, ready for a spreadsheet or a table in the SI.
+
+## NIST data
+
+**Fetch from NIST** asks the [NIST Chemistry WebBook](https://webbook.nist.gov/)
+for the compound and adds what it holds:
+
+| Group | Contents |
+|-------|----------|
+| NIST | Name, WebBook ID, link to the WebBook page, CAS number |
+| NIST: gas phase thermochemistry | ΔfH°gas, S°gas, ΔcH°gas, Cp,gas (at 298 K where given), Shomate equation coefficients |
+| NIST: condensed phase thermochemistry | ΔfH° and S° of the liquid or solid, ΔcH°, Cp |
+| NIST: phase change | **Boiling, melting and triple point** (in K and °C), critical constants, **ΔvapH**, ΔsubH, ΔfusH, Antoine equation parameters, boiling points at reduced pressure |
+| NIST: Henry's law | Henry's law constants in water |
+| NIST: ion energetics | Ionization energy, proton affinity, gas basicity, appearance energies |
+
+Where the WebBook gives many values (several measurements, or a value at
+many temperatures), the row shows one: NIST's evaluated value, or the one at
+298 K. Hover over it to see all of them with their method and reference. A
+ticked NIST row pastes as, for example, `ΔfH°gas = −234 ± 2 kJ/mol`.
+
+The WebBook has no API, so ChemRD reads its pages. It needs a few seconds,
+because it waits half a second between requests: NIST limits how fast it
+may be asked, and answers "rate limit" if asked too often. If that happens,
+wait a minute and press the button again. The WebBook covers a few tens of
+thousands of mostly small molecules: many larger or new compounds are not
+in it. Answers are kept for the rest of the session.
+
+The WebBook's data are © the U.S. Secretary of Commerce (NIST Standard
+Reference Database 69). Cite the WebBook and the original reference (in the
+tooltip) when you use a value.
 
 ## Pasting properties below a molecule
 
@@ -147,11 +180,16 @@ together.
 ## Reference spectra
 
 **Reference spectra** fetches the experimental mass spectra PubChem holds for
-the compound: GC-MS (NIST, MoNA), LC-MS and MS/MS (MassBank and others). Pick
-one from the list:
+the compound: GC-MS (NIST, MoNA), LC-MS and MS/MS (MassBank and others). With
+**NIST** ticked (the default), it also fetches the EI mass spectra of the
+[NIST Chemistry WebBook](#nist-data), which come first in the list. If NIST
+does not have the compound, has no spectrum of it or asks to slow down,
+PubChem's spectra are shown alone, and the status bar says why. Pick one
+from the list:
 
-- The plot shows its peaks. PubChem stores only the **five highest peaks** of
-  each spectrum, so that is all there is.
+- The plot shows its peaks. A NIST spectrum is the **full spectrum**, every
+  peak. PubChem stores only the **five highest peaks** of each spectrum, so
+  that is all there is for those.
 - Each peak is matched against the candidate fragments of the spectrum's
   precursor ion: within ±0.5 for unit-resolution spectra, or the larger of
   10 ppm and 5 mDa for accurate masses. Assigned peaks are drawn in blue.
@@ -160,11 +198,40 @@ one from the list:
 - Click a row to mark the fragment on the structure; hover to see all
   candidates and the spectrum's details (instrument, collision energy, ID).
 - **Paste peak list below molecule** writes `MS (EI) m/z (%): ...` with these
-  peaks.
+  peaks (the 12 strongest, for a full spectrum).
 
 These are literature reference data. Use them to compare with your own
 spectrum, and cite the source (the spectrum ID is in the list) if you quote
 them.
+
+## IR tab
+
+The **IR** tab shows the IR spectra the NIST WebBook holds for the compound.
+Press **Fetch from NIST** (here or on the Properties tab), then pick a
+spectrum from the list. Full-range gas phase spectra come first, then
+condensed phase ones, then high-resolution quantitative sets.
+
+The WebBook often keeps a compound's spectra under another of its entries:
+the racemate, the entry without stereochemistry, or one stereoisomer. If the
+entry that matches your structure has no IR spectrum, ChemRD looks in those
+entries too, and their spectra are listed with the entry's name in front
+(for example `2-Butanol: gas`).
+
+- The plot is in % transmittance against wavenumber, high wavenumbers on the
+  left. Spectra stored as absorbance or in micrometres are converted.
+- The strongest bands are picked and labelled: s, m, w = strong, medium,
+  weak. Band picking is automatic: check it against the plot before you
+  quote it.
+- **Paste bands** writes `IR (gas): νmax 1738 (s), 1366 (s), ... cm⁻¹`
+  below the molecule.
+- **Copy data** puts the spectrum on the clipboard as two columns, cm⁻¹ and
+  %T, to plot it with your own data.
+- **WebBook page** opens the compound's WebBook page in the browser.
+
+Gas phase spectra differ from the ATR or KBr spectra of the solid. For
+example, benzoic acid shows a free O–H at 3582 cm⁻¹ and its C=O at
+1770 cm⁻¹ as a gas, where the hydrogen-bonded solid gives a broad O–H and
+C=O near 1690 cm⁻¹.
 
 ## Worked example: characterisation data for aspirin
 
@@ -184,14 +251,17 @@ them.
 7. Drag a selection box around the molecule and its texts and press
    **Copy SVG**: structure, properties and HRMS line come out as one SVG.
 
-## What is sent to PubChem
+## What is sent to PubChem and NIST
 
-Nothing is sent until you press **Fetch from PubChem** or
-**Reference spectra**. Then the structure's InChIKey is sent to
-pubchem.ncbi.nlm.nih.gov (or, if PubChem does not know that key, the
-SMILES). Nothing else leaves your computer. A structure PubChem does not
-have (exact stereochemistry and charge included) gives "not in PubChem"; the
-RDKit properties still work.
+Nothing is sent until you press **Fetch from PubChem**,
+**Reference spectra** (to NIST as well, if NIST is ticked) or
+**Fetch from NIST**. Then the structure's InChIKey
+is sent to pubchem.ncbi.nlm.nih.gov (or, if PubChem does not know that key,
+the SMILES); for NIST, its InChI is sent to webbook.nist.gov (and, if the
+WebBook does not know it, the CAS number PubChem gave, if PubChem was asked
+first). Nothing else leaves your computer. A structure a database does not
+have (exact stereochemistry and charge included) gives "not in PubChem" or
+"not in the NIST WebBook"; the RDKit properties still work.
 
 ## How the numbers are computed
 
