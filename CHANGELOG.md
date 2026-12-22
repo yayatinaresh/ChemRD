@@ -4,6 +4,16 @@ Versions follow [semantic versioning](https://semver.org/): the last number
 goes up for bug fixes, the middle one for new features, the first one for
 changes that break files or habits from earlier versions.
 
+## 1.1.0 (2026-12-22)
+
+### Added
+- **Reaction builder** (button above the editor): a reaction written in
+  boxes, reactants, reagents above and below the arrow, and products, step
+  by step, with a live preview, in its own tab next to Canvas and Tiles.
+  Names are looked up on PubChem, the NIST WebBook, or PubChem then NIST.
+  It writes an ordinary scheme line, and loads one from the editor to
+  change it.
+
 ## 1.0.0 (2026-12-22)
 
 First numbered release, with ready-made programs for Windows and Linux.

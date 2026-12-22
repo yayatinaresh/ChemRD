@@ -80,6 +80,37 @@ O=Cc1ccco1 furfural + N -[MeOH | 25 °C]-> OC(N)c1ccco1 hemiaminal -[−H_2O]-> 
 - Text schemes have only the forward arrow. Equilibrium, resonance,
   retrosynthetic and curved arrows are drawn on the canvas.
 
+### Reaction builder
+
+If you prefer boxes to typing the syntax, press **Reaction builder** above
+the editor, or open the **Reaction builder** tab next to **Canvas** and
+**Tiles**. Go back with the **Canvas** tab or **Back to canvas**; the
+builder keeps what is in it. It is laid out like a reaction:
+
+| Box | What goes in |
+|-----|--------------|
+| **Reactants** (left) | One species per line: a SMILES, optionally followed by a label (`O=Cc1ccco1 furfural`), or simply a **name** (`ammonia`, `benzaldehyde`), which is looked up a moment after you stop typing |
+| **Above the arrow** | One entry per line (reagents, catalyst). `@SMILES` draws a structure |
+| **Below the arrow** | One entry per line (solvent, temperature, time) |
+| **Products** (right) | Like the reactants |
+
+- The **preview** shows the scheme as it will be drawn, and the line below it
+  is the scheme line it writes.
+- **Add step →** continues the scheme: the products of this step are the
+  starting materials of the next. ◀ ▶ go back and forth between the steps;
+  **Remove this step** takes out the current arrow and its products.
+- **Add to editor** appends the scheme as a new line and draws it. After
+  that, the button becomes **Update line N**: change something and press it
+  again to replace that line.
+- To change a scheme that is already in the editor, put the cursor on its
+  line and press **Reaction builder**: the line is loaded into the boxes.
+- **Look names up on** chooses where names are looked up: **PubChem, then
+  NIST** (the default: the NIST Chemistry WebBook is tried for names PubChem
+  does not know), **PubChem** or **NIST** only. Below the preview, each name
+  is listed with the SMILES found and where it came from. A name neither
+  knows is shown in red; write its SMILES instead.
+  Branches (`>` lines) are not edited in the builder; add them in the editor.
+
 ## Branched schemes
 
 A line starting with `>` is a **branch** of the scheme line above it. It names

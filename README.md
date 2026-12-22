@@ -53,6 +53,9 @@ no ChemDraw licence.
   number, IUPAC name, melting and boiling points, solubility, pKa and GHS
   hazards, and NIST WebBook thermochemistry (ΔfH°, S°, Cp, ΔvapH, Antoine
   constants, ionization energy). Paste any of it **below the structure**.
+- A **reaction builder**: write a reaction in boxes (reactants, reagents
+  above and below the arrow, products), step by step, with names looked up
+  on PubChem or the NIST WebBook and a live preview. It writes an ordinary scheme line.
 - **IR spectra** from the NIST WebBook (mostly gas phase), with the main
   bands picked, ready to paste as an `IR: νmax ... cm⁻¹` line.
 - **Mass spectrometry**: m/z and isotope patterns of the common ions, a ready
@@ -117,6 +120,12 @@ the canvas and drag from HMF to BHMF. With the arrow selected, type
 canvas (`°` is on the symbol bar at the bottom). Move the molecules: the
 arrow follows.
 
+Prefer to write a whole reaction at once? Press **Reaction builder** above
+the editor: put the reactants, the reagents above and below the arrow, and
+the products in their boxes (SMILES, or just names, looked up on PubChem or
+the NIST WebBook), watch the preview, and press **Add to editor**. Go back
+with the **Canvas** tab. See [Reaction builder](docs/input.md#reaction-builder).
+
 **4. Add data.** Click HMF and press **Properties** (top right of the
 canvas) to open the properties panel. Tick what you want
 (formula and MW are ticked already) and press **Paste below molecule**. On the
@@ -139,7 +148,7 @@ The [user guide](docs/README.md) covers everything in detail:
 | | |
 |---|---|
 | [Installation](docs/installation.md) | conda or pip, launchers, standalone builds |
-| [Writing molecules and schemes](docs/input.md) | SMILES lines, schemes, branches, text markup, ions, stereo, alignment |
+| [Writing molecules and schemes](docs/input.md) | SMILES lines, schemes, the reaction builder, branches, text markup, ions, stereo, alignment |
 | [The canvas](docs/canvas.md) | Arrows, text, structure editing, symbol bar, shortcuts |
 | [Journal styles](docs/journal-styles.md) | The presets, their sources and limits |
 | [Properties and mass spectra](docs/properties.md) | Properties, PubChem and NIST data, HRMS, fragments, reference MS and IR spectra |
@@ -172,7 +181,7 @@ Anything else as LaTeX math: `l"\Delta G^\circ_{298}"`, `l"\frac{k_B T}{h}"`
 
 ```bash
 python chemrd.py --selftest      # prints "selftest: OK"
-python chemrd.py --version       # prints "ChemRD 1.0.0"
+python chemrd.py --version       # prints the version, e.g. "ChemRD 1.1.0"
 ```
 
 What changed in each version: [CHANGELOG](CHANGELOG.md).

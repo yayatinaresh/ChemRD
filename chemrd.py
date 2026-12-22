@@ -13,7 +13,7 @@ Usage:
     python chemrd.py [molecules.smi]
     python chemrd.py --version | --selftest
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 import json
 import math
 import os
@@ -614,6 +614,33 @@ class LookupThread(QThread):
                 ok.append((n, pubchem_smiles(n)))
             except Exception as e:  # noqa: BLE001
                 bad.append("%s: %s" % (n, e))
+        self.got.emit(ok, bad)
+
+
+NAME_SOURCES = [("PubChem, then NIST", ("PubChem", "NIST")), ("PubChem", ("PubChem",)),
+                ("NIST", ("NIST",))]
+
+
+class NameThread(QThread):
+    """Names -> SMILES off the GUI thread, from the sources in order."""
+    got = Signal(list, list)  # [(name, smiles, source)], [(name, error)]
+
+    def __init__(self, names, sources):
+        super().__init__()
+        self.names, self.sources = names, sources
+
+    def run(self):
+        ok, bad = [], []
+        for n in self.names:
+            errs = []
+            for src in self.sources:
+                try:
+                    ok.append((n, (pubchem_smiles if src == "PubChem" else nist_smiles)(n), src))
+                    break
+                except Exception as e:  # noqa: BLE001
+                    errs.append("%s: %s" % (src, e))
+            else:
+                bad.append((n, "; ".join(errs)))
         self.got.emit(ok, bad)
 
 
@@ -1460,6 +1487,25 @@ def nist_ir(nid, index):
     if key not in _NIST_IR:
         _NIST_IR[key] = parse_jcamp(_nist_get({"JCAMP": nid, "Index": index, "Type": "IR"}))
     return _NIST_IR[key]
+
+
+def nist_smiles(name):
+    """SMILES of a compound name (or CAS number), from the structure (InChI)
+    the NIST WebBook gives for it. Network."""
+    import html
+    page = _nist_get({"Name": name, "Units": "SI"})
+    if not page or "<title>Name Not Found" in page:
+        raise ValueError("not in the NIST WebBook")
+    if "<title>Search Results" in page:  # several: the first
+        m = re.search(r'<li><a href="/cgi/cbook\.cgi\?ID=([A-Z][0-9A-Z]+)&amp;Units=SI">', page)
+        if not m:
+            raise ValueError("not in the NIST WebBook")
+        page = _nist_get({"ID": m.group(1), "Units": "SI"})
+    m = re.search(r'<span class="inchi-text">\s*(InChI=[^<\s]+)', page)
+    mol = Chem.MolFromInchi(html.unescape(m.group(1))) if m else None
+    if mol is None:
+        raise ValueError("the NIST WebBook has no structure for it")
+    return Chem.MolToSmiles(mol)
 
 
 def nist_ms(mol):
@@ -5823,6 +5869,351 @@ class PropertiesPanel(QWidget):
         self.canvas.text_below(self.key, "MS (%s) m/z (%%): %s" % (src, peaks), "ms")
 
 
+# ---- reaction builder: boxes for reactants, reagents and products -> a scheme line
+def is_smiles(token):
+    """True if token parses as a SMILES (RDKit's log is off, see the top)."""
+    return bool(token) and not token.startswith("@") and Chem.MolFromSmiles(token) is not None
+
+
+def builder_species(text):
+    """The species lines of a builder box (blank lines and spaces dropped)."""
+    return [" ".join(ln.split()) for ln in text.splitlines() if ln.strip()]
+
+
+def builder_line(segments, arrows, resolve=lambda s: s):
+    """Scheme line from the builder: segments = [[species line, ...], ...]
+    (one more than arrows), arrows = [([above lines], [below lines]), ...].
+    resolve(species line) -> 'SMILES name' (or None: not known yet)."""
+    out = []
+    for k, seg in enumerate(segments):
+        out.append(" + ".join(resolve(s) for s in seg))
+        if k < len(arrows):
+            above, below = (" ; ".join(t.strip() for t in part if t.strip()) for part in arrows[k])
+            if below or above.endswith("]"):  # "@[Pd]]->" would end the label early
+                out.append("-[%s | %s]->" % (above, below))
+            else:
+                out.append("-[%s]->" % above if above else "->")
+    return " ".join(p for p in out if p)
+
+
+def builder_parts(line):
+    """A scheme line -> (segments, arrows) for the builder; None if the line
+    is not a plain scheme (no arrow, or a branch or comment line)."""
+    s = line.strip()
+    if not s or s[0] in "#>" or not _ARROW.search(s):
+        return None
+    segs, arrows, cur = [], [], []
+    for n in parse_scheme(s):
+        if n["type"] == "sp":
+            t = n["smi"] + ((" " + n["name"]) if n["name"] else "")
+            cur.append(t + (" (%s)" % _num(n["angle"], 1) if n["angle"] else ""))
+        elif n["type"] == "arrow":
+            segs.append(cur)
+            cur = []
+            arrows.append((n["above"], n["below"]))
+    segs.append(cur)
+    return segs, arrows
+
+
+class ReactionBuilder(QWidget):
+    """A reaction written in boxes (reactants, reagents above and below the
+    arrow, products), step by step, instead of as a scheme line. Names are
+    looked up on PubChem. The result is a normal scheme line in the editor."""
+
+    SPECIES_HINT = ("One per line: a SMILES, or a name to look up (PubChem, NIST).\n"
+                    "Optional label after a SMILES:\n  O=Cc1ccco1 furfural\n  ammonia")
+    REAGENT_HINT = "One per line, e.g.\n  MeOH\n  25 °C\n  @C=O  (a structure)"
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.segs, self.arrows, self.k = [[], []], [([], [])], 0
+        self.cache, self.failed, self.asking = {}, {}, set()  # name -> (smiles, source) / error
+        self.edit_block, self._loading, self._thread = None, False, None
+        lay = QVBoxLayout(self)
+
+        nav = QHBoxLayout()
+        self.step_label = QLabel()
+        self.step_label.setStyleSheet("font-weight: bold;")
+        self.b_prev, self.b_next = QToolButton(), QToolButton()
+        self.b_prev.setArrowType(Qt.LeftArrow)
+        self.b_next.setArrowType(Qt.RightArrow)
+        self.b_prev.setToolTip("Previous step")
+        self.b_next.setToolTip("Next step")
+        self.b_prev.clicked.connect(lambda: self.show_step(self.k - 1))
+        self.b_next.clicked.connect(lambda: self.show_step(self.k + 1))
+        b_add = QPushButton("Add step  →")
+        b_add.setToolTip("Continue the scheme: a new step that starts from these products")
+        b_add.clicked.connect(self.add_step)
+        self.b_del = QPushButton("Remove this step")
+        self.b_del.clicked.connect(self.remove_step)
+        for w in (self.step_label, self.b_prev, self.b_next, b_add, self.b_del):
+            nav.addWidget(w)
+        nav.addStretch(1)
+        nav.addWidget(QLabel("Look names up on"))
+        self.source = QComboBox()
+        for label, _ in NAME_SOURCES:
+            self.source.addItem(label)
+        self.source.setToolTip("Where a name typed in Reactants or Products is looked up.\n"
+                               "PubChem knows far more compounds; the NIST WebBook is tried\n"
+                               "next for names PubChem does not know")
+        self.source.currentIndexChanged.connect(self._source_changed)
+        nav.addWidget(self.source)
+        lay.addLayout(nav)
+
+        def box(hint, height=None):
+            e = QPlainTextEdit()
+            e.setPlaceholderText(hint)
+            e.setTabChangesFocus(True)
+            if height:
+                e.setMaximumHeight(height)
+            e.textChanged.connect(self._changed)
+            return e
+
+        grid = QGridLayout()
+        self.r_label, self.p_label = QLabel(), QLabel()
+        for lab in (self.r_label, self.p_label):
+            lab.setStyleSheet("font-weight: bold;")
+        self.r_box, self.p_box = box(self.SPECIES_HINT), box(self.SPECIES_HINT)
+        self.a_box, self.b_box = box(self.REAGENT_HINT, 110), box(self.REAGENT_HINT, 110)
+        arrow = QLabel("⟶")
+        arrow.setAlignment(Qt.AlignCenter)
+        f = arrow.font()
+        f.setPointSize(f.pointSize() * 3)
+        arrow.setFont(f)
+        mid = QVBoxLayout()
+        mid.addWidget(QLabel("Above the arrow (reagents, catalyst)"))
+        mid.addWidget(self.a_box)
+        mid.addWidget(arrow)
+        mid.addWidget(QLabel("Below the arrow (solvent, temperature, time)"))
+        mid.addWidget(self.b_box)
+        grid.addWidget(self.r_label, 0, 0)
+        grid.addWidget(self.p_label, 0, 2)
+        grid.addWidget(self.r_box, 1, 0)
+        grid.addLayout(mid, 1, 1)
+        grid.addWidget(self.p_box, 1, 2)
+        grid.setColumnStretch(0, 3)
+        grid.setColumnStretch(1, 2)
+        grid.setColumnStretch(2, 3)
+        lay.addLayout(grid, 2)
+
+        self.preview = QSvgWidget()
+        self.preview_area = QScrollArea()
+        self.preview_area.setWidgetResizable(False)
+        self.preview_area.setAlignment(Qt.AlignCenter)
+        self.preview_area.setStyleSheet("QScrollArea { background: white; }")
+        self.preview_area.setMinimumHeight(170)
+        self.preview_area.setWidget(self.preview)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        lay.addWidget(QLabel("Preview"))
+        lay.addWidget(self.preview_area, 2)
+        self.line = QLineEdit()
+        self.line.setReadOnly(True)
+        self.line.setToolTip("The scheme line this writes into the editor")
+        lay.addWidget(self.line)
+        lay.addWidget(self.note)
+
+        row = QHBoxLayout()
+        b_clear = QPushButton("Clear")
+        b_clear.setToolTip("Start a new reaction")
+        b_clear.clicked.connect(self.clear)
+        self.b_put = QPushButton("Add to editor")
+        self.b_put.setDefault(True)
+        self.b_put.clicked.connect(self.put)
+        b_close = QPushButton("Back to canvas")
+        b_close.setToolTip("Go back to the canvas (the builder keeps what is in it)")
+        b_close.clicked.connect(lambda: self.win.tabs.setCurrentWidget(self.win.canvas_panel))
+        row.addWidget(b_clear)
+        row.addStretch(1)
+        row.addWidget(self.b_put)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(700)
+        self.timer.timeout.connect(self.update_preview)
+        self.show_step(0)
+
+    # ---- the reaction, step by step
+    def load(self, segs, arrows, block=None, text=None):
+        """Show a reaction; block/text: the editor line it came from (replaced on Update)."""
+        self.segs = [list(s) for s in segs] or [[], []]
+        self.arrows = [(list(a), list(b)) for a, b in arrows] or [([], [])]
+        while len(self.segs) < len(self.arrows) + 1:
+            self.segs.append([])
+        self.edit_block = (block, text) if block is not None else None
+        self.b_put.setText("Update line %d" % (block + 1) if block is not None else "Add to editor")
+        self.show_step(0)
+
+    def clear(self):
+        self.load([[], []], [([], [])])
+
+    def show_step(self, k):
+        k = max(0, min(k, len(self.arrows) - 1))
+        self.k = k
+        n = len(self.arrows)
+        self._loading = True
+        self.r_box.setPlainText("\n".join(self.segs[k]))
+        self.p_box.setPlainText("\n".join(self.segs[k + 1]))
+        self.a_box.setPlainText("\n".join(self.arrows[k][0]))
+        self.b_box.setPlainText("\n".join(self.arrows[k][1]))
+        self._loading = False
+        self.step_label.setText("Step %d of %d" % (k + 1, n))
+        self.r_label.setText("Reactants" if k == 0 else "Starting materials (products of step %d)" % k)
+        self.p_label.setText("Products" if k == n - 1 else "Products (start of step %d)" % (k + 2))
+        self.b_prev.setEnabled(k > 0)
+        self.b_next.setEnabled(k < n - 1)
+        self.b_del.setEnabled(n > 1)
+        self.update_preview()
+
+    def add_step(self):
+        self.arrows.insert(self.k + 1, ([], []))
+        self.segs.insert(self.k + 2, [])
+        self.show_step(self.k + 1)
+        self.p_box.setFocus()
+
+    def remove_step(self):
+        """Remove the current arrow and what it led to (its products, unless
+        a later step starts from them)."""
+        if len(self.arrows) < 2:
+            return
+        k = self.k
+        del self.arrows[k]
+        del self.segs[k + 1]
+        self.show_step(min(k, len(self.arrows) - 1))
+
+    def _changed(self):
+        if self._loading:
+            return
+        k = self.k
+        self.segs[k] = builder_species(self.r_box.toPlainText())
+        self.segs[k + 1] = builder_species(self.p_box.toPlainText())
+        self.arrows[k] = ([t for t in self.a_box.toPlainText().splitlines() if t.strip()],
+                          [t for t in self.b_box.toPlainText().splitlines() if t.strip()])
+        self.timer.start()
+
+    # ---- names -> SMILES (PubChem)
+    def resolve(self, s):
+        """'SMILES label' as it is; a name -> 'SMILES name' once known, else None."""
+        if is_smiles(s.split()[0]):
+            return s
+        hit = self.cache.get(s.lower())
+        return "%s %s" % (hit[0], s) if hit else None
+
+    def _source_changed(self):
+        self.failed = {}  # try the names that were not found again, on the new sources
+        self.update_preview()
+
+    def _lookup(self, names):
+        if not names or (self._thread is not None and self._thread.isRunning()):
+            return
+        self.asking = {n.lower() for n in names}
+        self._thread = NameThread(sorted(names), NAME_SOURCES[self.source.currentIndex()][1])
+        self._thread.got.connect(self._looked_up)
+        self._thread.start()
+
+    def _looked_up(self, ok, bad):
+        for name, smi, src in ok:
+            self.cache[name.lower()] = (smi, src)
+        for name, err in bad:
+            self.failed[name.lower()] = err
+        self.asking = set()
+        self.update_preview()
+
+    # ---- preview and output
+    def _problems(self):
+        """(unknown names, names PubChem did not find, syntax warnings)."""
+        unknown, missing, warn = [], [], []
+        for seg in self.segs:
+            for s in seg:
+                if self.resolve(s) is None:
+                    (missing if s.lower() in self.failed else unknown).append(s)
+                if " + " in s or "->" in s:
+                    warn.append("'%s': a species cannot contain ' + ' or '->'" % s)
+        for a, b in self.arrows:
+            for t in a + b:
+                if "|" in t or "]->" in t:
+                    warn.append("'%s': '|' and ']->' cannot be used on the arrow" % t)
+        return unknown, missing, warn
+
+    def update_preview(self):
+        unknown, missing, warn = self._problems()
+        todo = {s for s in unknown if s.lower() not in self.asking}
+        if todo:
+            self._lookup(todo)
+        elif unknown and not self.asking:  # asked while another lookup ran: ask again soon
+            self.timer.start()
+        line = builder_line(self.segs, self.arrows, lambda s: self.resolve(s) or "?")
+        self.line.setText(line)
+        notes = []
+        if unknown:
+            notes.append("Looking up (%s): %s" % (self.source.currentText(), ", ".join(unknown)))
+        if missing:
+            notes.append("<span style='color:#b00020'>Not found: %s. Write its SMILES instead, or "
+                         "look it up elsewhere.</span>" % "; ".join(
+                             "%s (%s)" % (m, self.failed.get(m.lower(), "")) for m in missing))
+        found = ["%s → %s (%s)" % (s, self.cache[s.lower()][0], self.cache[s.lower()][1])
+                 for seg in self.segs for s in seg if s.lower() in self.cache]
+        if found:
+            notes.append("<span style='color:#666'>Looked up: %s</span>" % "; ".join(found))
+        notes += ["<span style='color:#b00020'>%s</span>" % w for w in warn]
+        empty = not self.segs[0] or not any(self.segs[1:])
+        if empty:
+            notes.append("Fill in at least a reactant and a product.")
+        self.note.setText("<br>".join(notes))
+        self.b_put.setEnabled(not (unknown or missing or warn or empty))
+        if unknown or missing or empty:
+            self._show_svg(None)
+            return
+        try:
+            nodes = parse_scheme(line)
+            svg = self.win._draw_scheme(nodes, [], self.win.scheme_template, self.win.hetero.currentText())
+            self._show_svg(svg)
+        except Exception as e:  # noqa: BLE001
+            self._show_svg(None)
+            self.note.setText("<span style='color:#b00020'>%s</span>" % str(e).replace("\n", " "))
+            self.b_put.setEnabled(False)
+
+    def _show_svg(self, svg):
+        if svg is None:
+            self.preview.load(QByteArray(b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'))
+            self.preview.setFixedSize(1, 1)
+            return
+        self.preview.load(qt_svg(svg))
+        size = self.preview.renderer().defaultSize()
+        z = self.win.zoom.value()
+        self.preview.setFixedSize(QSize(int(size.width() * z), int(size.height() * z)))
+
+    def put(self):
+        unknown, missing, warn = self._problems()
+        if unknown or missing or warn:
+            return
+        line = builder_line(self.segs, self.arrows, self.resolve)
+        ed = self.win.editor
+        if self.edit_block is not None:
+            n, old = self.edit_block
+            blk = ed.document().findBlockByNumber(n)
+            if blk.isValid() and blk.text() == old:
+                cur = QTextCursor(blk)  # the whole line (block), not its wrapped first row
+                cur.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                cur.insertText(line)
+                self.edit_block = (n, line)
+                self.win.render()
+                self.win.statusBar().showMessage("Updated line %d" % (n + 1), 4000)
+                return
+            self.edit_block = None  # the line changed meanwhile: add a new one
+            self.b_put.setText("Add to editor")
+        text = ed.toPlainText()
+        ed.setPlainText(text + ("" if not text or text.endswith("\n") else "\n") + line + "\n")
+        n = ed.document().blockCount() - 2
+        self.edit_block = (n, line)
+        self.b_put.setText("Update line %d" % (n + 1))
+        self.win.render()
+        self.win.statusBar().showMessage("Added the reaction as line %d" % (n + 1), 4000)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, smi_path=None):
         super().__init__()
@@ -5872,6 +6263,12 @@ class MainWindow(QMainWindow):
                                     "text and canvas (changes made to the example are dropped)")
         self.btn_example.toggled.connect(self.toggle_example)
         self._stash = None
+        self.btn_builder = QPushButton("Reaction builder")
+        self.btn_builder.setToolTip("Write a reaction in boxes: reactants, reagents above and below\n"
+                                    "the arrow, products, step by step, with a live preview. Names\n"
+                                    "are looked up on PubChem. With the cursor on a scheme line,\n"
+                                    "that line is loaded to edit it")
+        self.btn_builder.clicked.connect(self.open_builder)
         self.lookup_edit = QLineEdit()
         self.lookup_edit.setPlaceholderText("PubChem name or CAS; separate several with ;")
         self.btn_lookup = QPushButton("Add from PubChem")
@@ -5947,6 +6344,7 @@ class MainWindow(QMainWindow):
         head = QHBoxLayout()
         head.addWidget(QLabel("Molecules"))
         head.addStretch(1)
+        head.addWidget(self.btn_builder)
         head.addWidget(self.btn_example)
         lv.addLayout(head)
         lv.addWidget(self.editor, 1)
@@ -5977,6 +6375,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.canvas_panel, "Canvas")
         self.tabs.addTab(scroll, "Tiles (errors, stereo badges)")
+        self.builder = ReactionBuilder(self)
+        self.tabs.addTab(self.builder, "Reaction builder")
         self.btn_props = QPushButton("Properties")
         self.btn_props.setCheckable(True)
         self.btn_props.setToolTip("Show or hide the properties and mass spectra panel\n"
@@ -6030,6 +6430,27 @@ class MainWindow(QMainWindow):
         if smi_path:
             self.load_file(smi_path)
         self.render()
+
+    def open_builder(self):
+        """Show the reaction builder tab; with the cursor on a scheme line, load it."""
+        blk = self.editor.textCursor().block()
+        parts = builder_parts(blk.text())
+        if parts:
+            self.builder.load(*parts, block=blk.blockNumber(), text=blk.text())
+        self.tabs.setCurrentWidget(self.builder)
+
+    def scheme_template(self, smiles):
+        """The alignment template render() would pick for these SMILES."""
+        txt = self.core.text().strip()
+        low = txt.lower()
+        if low in ("", "auto"):
+            return auto_template(smiles, self.hetero.currentText()) or "chain"
+        if low == "none":
+            return None
+        try:
+            return make_template(txt)
+        except ValueError:
+            return None
 
     def toggle_example(self, on):
         """Example on: keep the user's text and canvas aside and show EXAMPLE;
@@ -6460,6 +6881,9 @@ def selftest():
     ok = len(win.tiles) == 3 and all(r[1] and "<svg" in r[1] for r in win.results)
     ok = ok and "<text" in win.results[2][1] and win.results[2][1].count("<polygon") == 4
     ok = ok and win.results[0][3] is not None and pubchem_ok_parse() and nist_ok_parse()
+    line = "O=Cc1ccco1 furfural + N -[MeOH | 25 °C]-> N=Cc1ccco1 imine -[H_2]-> NCc1ccco1 (90)"
+    parts = builder_parts(line)  # reaction builder: scheme line -> boxes -> the same line
+    ok = ok and parts is not None and builder_line(*parts) == line and builder_parts("> a -> b") is None
     cv = win.canvas  # canvas: an arrow between two molecules, saved and restored
     k = list(cv.mols)
     cv.state["arrows"].append({"kind": "equilibrium", "a": {"key": k[0], "off": [5, 5]},
